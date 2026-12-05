@@ -84,12 +84,16 @@ persistent networking is in place and the runtime state matches.
 
 1. WHEN the coordinator calls `configure_interface(name, address,
    netmask, gateway)` THE SYSTEM SHALL dispatch a PowerShell script
-   that first removes any existing IP on the adapter
-   (`Remove-NetIPAddress -InterfaceAlias '<name>' -Confirm:$false`)
-   and then calls `New-NetIPAddress -InterfaceAlias '<name>'
-   -IPAddress '<address>' -PrefixLength <N> [-DefaultGateway
-   '<gateway>']` through the runner with `elevated=True` when
-   configured.
+   (MYT-200, D38) that first adds the new address (`New-NetIPAddress
+   -InterfaceAlias '<name>' -IPAddress '<address>' -PrefixLength <N>`,
+   skipped when already present), only after that succeeds removes the
+   adapter's other IPv4 addresses (`Remove-NetIPAddress -InterfaceAlias
+   '<name>' -IPAddress <old> -Confirm:$false`), and, when `gateway` is
+   given, replaces the adapter's default route (`Remove-NetRoute` /
+   `New-NetRoute -DestinationPrefix '0.0.0.0/0' -NextHop '<gateway>'`)
+   unless it already points at `gateway`, through the runner with
+   `elevated=True` when configured.  The idempotency probe compares
+   the gateway as well as the address.
 2. WHEN `netmask` is a dotted-quad mask (e.g. `255.255.255.0`) THE
    SYSTEM SHALL convert it to an integer prefix length by counting
    set bits; when `netmask` is already a string of a small integer

@@ -93,10 +93,16 @@ details on local/remote execution, reliability tracking, and aspect configuratio
 
 | Method | Signature | Description |
 |---|---|---|
-| `add_service` | `(service, zone) → WindowsFirewallActionResult` | Resolve `(port, proto)` via bundled services table, `New-NetFirewallRule -DisplayName 'codecraftai-svc-<service>' -Profile <zone> …` |
-| `remove_service` | `(service, zone) → WindowsFirewallActionResult` | `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>'` |
-| `add_port` | `(port, protocol, zone) → WindowsFirewallActionResult` | `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>' -Profile <zone> …` |
-| `remove_port` | `(port, protocol, zone) → WindowsFirewallActionResult` | `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>'` |
+| `add_service` | `(service, zone) → WindowsFirewallActionResult` | Resolve `(port, proto)` via bundled services table, `New-NetFirewallRule -DisplayName 'codecraftai-svc-<service>-<zone>' -Profile <zone> …` |
+| `remove_service` | `(service, zone) → WindowsFirewallActionResult` | `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>-<zone>'` |
+| `add_port` | `(port, protocol, zone) → WindowsFirewallActionResult` | `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>' -Profile <zone> …` |
+| `remove_port` | `(port, protocol, zone) → WindowsFirewallActionResult` | `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>'` |
+
+Rule names carry the zone (MYT-492, D38) so one service / port can be opened
+in several profiles independently.  Rules created by earlier versions
+(no zone in the name) still match: the existence probe looks up both names
+with their `Profile`; such a rule satisfies `add_*` for any zone its Profile
+covers and is removed by `remove_*` when its Profile contains the zone.
 | `add_rich_rule` | `(rule, zone) → WindowsFirewallActionResult` | `New-NetFirewallRule <rule> -Profile <zone>` where rule is splatted parameters |
 | `remove_rich_rule` | `(rule, zone) → WindowsFirewallActionResult` | Parse DisplayName from rule, `Remove-NetFirewallRule -DisplayName '<name>'` |
 | `set_default_zone` | `(zone) → WindowsFirewallActionResult` | Documented no-op — `SKIPPED` for valid profile names, `FAILED` otherwise |
@@ -215,10 +221,10 @@ single-line and quoted-in using PowerShell escape conventions.
 
 | Operation | PowerShell script |
 |---|---|
-| Add service | `New-NetFirewallRule -DisplayName 'codecraftai-svc-<service>' -Direction Inbound -Action Allow -Protocol <proto> -LocalPort <port> -Profile <zone>` |
-| Remove service | `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>'` |
-| Add port | `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<proto>' -Direction Inbound -Action Allow -Protocol <proto> -LocalPort <port> -Profile <zone>` |
-| Remove port | `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<proto>'` |
+| Add service | `New-NetFirewallRule -DisplayName 'codecraftai-svc-<service>-<zone>' -Direction Inbound -Action Allow -Protocol <proto> -LocalPort <port> -Profile <zone>` |
+| Remove service | `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>-<zone>'` |
+| Add port | `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<proto>-<zone>' -Direction Inbound -Action Allow -Protocol <proto> -LocalPort <port> -Profile <zone>` |
+| Remove port | `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<proto>-<zone>'` |
 | Add rich rule | `New-NetFirewallRule <rule> -Profile <zone>` (rule is splatted parameters including `-DisplayName`) |
 | Remove rich rule | `Remove-NetFirewallRule -DisplayName '<name>'` where `<name>` is parsed from the rule string |
 | Set default zone | (no command — always `SKIPPED` or `FAILED`) |
@@ -273,8 +279,8 @@ The parser processes this JSON as follows:
 
 | `DisplayName` pattern | Maps to `WindowsZoneInfo` field |
 |---|---|
-| `codecraftai-svc-<service>` | `services` gets `<service>` |
-| `codecraftai-port-<port>-<protocol>` | `ports` gets `"<port>/<protocol>"` |
+| `codecraftai-svc-<service>[-<zone>]` | `services` gets `<service>` (zone suffix stripped; MYT-492) |
+| `codecraftai-port-<port>-<protocol>[-<zone>]` | `ports` gets `"<port>/<protocol>"` (zone suffix stripped; MYT-492) |
 | anything else | `rich_rules` gets a reconstructed splatted-parameters string |
 
 The parser:
@@ -328,9 +334,9 @@ profile, and compare against the expected `DisplayName`.
 
 | Method | Guard | Field inspected |
 |---|---|---|
-| `add_service()` | Rule with `DisplayName=codecraftai-svc-<service>` already exists in profile | `WindowsZoneInfo.services` |
+| `add_service()` | Rule with `DisplayName=codecraftai-svc-<service>-<zone>` (or a legacy zone-less `codecraftai-svc-<service>` whose Profile covers the zone) already exists | `WindowsZoneInfo.services` |
 | `remove_service()` | Rule with that name does not exist | `WindowsZoneInfo.services` |
-| `add_port()` | Rule with `DisplayName=codecraftai-port-<port>-<proto>` exists | `WindowsZoneInfo.ports` |
+| `add_port()` | Rule with `DisplayName=codecraftai-port-<port>-<proto>-<zone>` (or a legacy zone-less one whose Profile covers the zone) exists | `WindowsZoneInfo.ports` |
 | `remove_port()` | Rule with that name does not exist | `WindowsZoneInfo.ports` |
 | `add_rich_rule()` | Rule with the parsed `DisplayName` already exists | `WindowsZoneInfo.rich_rules` |
 | `remove_rich_rule()` | Rule with that `DisplayName` does not exist | `WindowsZoneInfo.rich_rules` |
@@ -379,7 +385,7 @@ All other failures from write operations are surfaced as
 
 ### Property 2: Service Addition Command Construction
 
-*For any* resolved `(port, protocol)` and valid profile `zone`, `add_service()` should dispatch a PowerShell `New-NetFirewallRule` command with `-DisplayName 'codecraftai-svc-<service>'`, `-Direction Inbound`, `-Action Allow`, `-Protocol <protocol>`, `-LocalPort <port>`, and `-Profile <zone>`.
+*For any* resolved `(port, protocol)` and valid profile `zone`, `add_service()` should dispatch a PowerShell `New-NetFirewallRule` command with `-DisplayName 'codecraftai-svc-<service>-<zone>'`, `-Direction Inbound`, `-Action Allow`, `-Protocol <protocol>`, `-LocalPort <port>`, and `-Profile <zone>`.
 
 **Validates: Requirements 1.1**
 
@@ -403,7 +409,7 @@ All other failures from write operations are surfaced as
 
 ### Property 6: Service Removal Command Construction
 
-*For any* service name and valid profile `zone`, `remove_service()` should dispatch `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>'`.
+*For any* service name and valid profile `zone`, `remove_service()` should dispatch `Remove-NetFirewallRule -DisplayName 'codecraftai-svc-<service>-<zone>'`.
 
 **Validates: Requirements 2.1**
 
@@ -415,7 +421,7 @@ All other failures from write operations are surfaced as
 
 ### Property 8: Port Addition Command Construction
 
-*For any* `(port, protocol, zone)`, `add_port()` should dispatch `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>' -Direction Inbound -Action Allow -Protocol <protocol> -LocalPort <port> -Profile <zone>`.
+*For any* `(port, protocol, zone)`, `add_port()` should dispatch `New-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>' -Direction Inbound -Action Allow -Protocol <protocol> -LocalPort <port> -Profile <zone>`.
 
 **Validates: Requirements 3.1**
 
@@ -427,7 +433,7 @@ All other failures from write operations are surfaced as
 
 ### Property 10: Port Removal Command Construction
 
-*For any* `(port, protocol)`, `remove_port()` should dispatch `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>'`.
+*For any* `(port, protocol)`, `remove_port()` should dispatch `Remove-NetFirewallRule -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>'`.
 
 **Validates: Requirements 4.1**
 

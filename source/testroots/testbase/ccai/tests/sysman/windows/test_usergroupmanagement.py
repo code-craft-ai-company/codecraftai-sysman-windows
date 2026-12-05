@@ -278,20 +278,23 @@ def test_create_user_constructs_new_localuser_script():
     invoked_script = write_calls[0]["args"][-1]
     testbase.assert_true("New-LocalUser -Name 'alice'" in invoked_script)
     testbase.assert_true("-Password $pw" in invoked_script)
+    # MYT-250 (D38): the password is read from stdin, never on argv.
     testbase.assert_true(
-        "ConvertTo-SecureString -AsPlainText -Force 'hunter2'"
+        "ConvertTo-SecureString -AsPlainText -Force "
+        "([Console]::In.ReadLine())"
         in invoked_script,
     )
+    testbase.assert_true("hunter2" not in invoked_script)
+    testbase.assert_equal(write_calls[0]["stdin"], "hunter2")
     testbase.assert_true("-FullName 'Alice A'" in invoked_script)
     return
 
 
 def test_create_user_password_redacted_in_recorded_command():
     """
-        The plaintext password embedded in the create_user
-        scriptblock is redacted in the recorded ``command`` field of
-        the result, but is preserved in the argv actually sent to the
-        runner.
+        MYT-250 (D38): the plaintext password is neither in the
+        recorded ``command`` field nor in the argv sent to the runner;
+        it travels on the runner's stdin.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -305,19 +308,21 @@ def test_create_user_password_redacted_in_recorded_command():
     spec = WindowsUserSpec(name="alice", password="hunter2")
     result = manager.create_user(spec=spec)
 
-    # Recorded argv must redact the password.
+    # Recorded argv carries no password.
     recorded_script = result.command[-1]
     testbase.assert_true("hunter2" not in recorded_script)
-    testbase.assert_true("<redacted>" in recorded_script)
 
-    # Runner argv must carry the plaintext.
+    # Runner argv carries no password either; stdin does.
     write_calls = [
         c for c in runner.calls
         if "New-LocalUser" in c["args"][-1]
     ]
     testbase.assert_equal(len(write_calls), 1)
-    runner_script = write_calls[0]["args"][-1]
-    testbase.assert_true("hunter2" in runner_script)
+    runner_argv = write_calls[0]["args"]
+    testbase.assert_true(
+        all("hunter2" not in token for token in runner_argv),
+    )
+    testbase.assert_equal(write_calls[0]["stdin"], "hunter2")
     return
 
 
@@ -350,7 +355,7 @@ def test_create_user_skipped_when_present():
 def test_create_user_dry_run_short_circuits():
     """
         Dry-run short-circuits create_user without invoking the runner
-        and the recorded command still has the password redacted.
+        and the recorded command carries no password.
     """
     runner = _MockCommandRunner()
     manager = WindowsUserGroupManager(
@@ -363,7 +368,6 @@ def test_create_user_dry_run_short_circuits():
     testbase.assert_equal(len(runner.calls), 0)
     recorded_script = result.command[-1]
     testbase.assert_true("hunter2" not in recorded_script)
-    testbase.assert_true("<redacted>" in recorded_script)
     return
 
 
@@ -515,8 +519,9 @@ def test_modify_user_failed_when_user_missing():
 
 def test_modify_user_password_redacted_in_recorded_command():
     """
-        modify_user with a password change records the argv with the
-        plaintext password redacted.
+        modify_user with a password change sends the password on stdin
+        only (MYT-250, D38): neither the runner argv nor the recorded
+        argv carries it.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -537,7 +542,13 @@ def test_modify_user_password_redacted_in_recorded_command():
     testbase.assert_equal(result.status, WindowsUserGroupActionStatus.SUCCESS)
     recorded_script = result.command[-1]
     testbase.assert_true("newpw" not in recorded_script)
-    testbase.assert_true("<redacted>" in recorded_script)
+    set_calls = [
+        c for c in runner.calls
+        if "Set-LocalUser" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(set_calls), 1)
+    testbase.assert_true("newpw" not in set_calls[0]["args"][-1])
+    testbase.assert_equal(set_calls[0]["stdin"], "newpw")
     return
 
 
@@ -549,7 +560,8 @@ def test_modify_user_password_redacted_in_recorded_command():
 def test_set_password_dispatches_set_localuser():
     """
         set_password dispatches a ``Set-LocalUser -Password`` script
-        that wraps the plaintext password via ``ConvertTo-SecureString``.
+        that reads the plaintext password from stdin via
+        ``ConvertTo-SecureString`` (MYT-250, D38).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -565,13 +577,15 @@ def test_set_password_dispatches_set_localuser():
         "Set-LocalUser -Name 'alice' -Password $pw" in runner_script,
     )
     testbase.assert_true(
-        "ConvertTo-SecureString -AsPlainText -Force 'newpw'"
+        "ConvertTo-SecureString -AsPlainText -Force "
+        "([Console]::In.ReadLine())"
         in runner_script,
     )
-    # Recorded command has the password redacted.
+    testbase.assert_true("newpw" not in runner_script)
+    testbase.assert_equal(runner.calls[0]["stdin"], "newpw")
+    # Recorded command carries no password.
     recorded_script = result.command[-1]
     testbase.assert_true("newpw" not in recorded_script)
-    testbase.assert_true("<redacted>" in recorded_script)
     return
 
 
@@ -1138,4 +1152,58 @@ def test_list_users_query_error_on_failure():
     except WindowsUserGroupQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_typographic_quote_in_user_name_is_doubled():
+    """
+        MYT-025: U+2019 closes a PowerShell single-quoted string just
+        like the ASCII apostrophe, so it is doubled as well.
+    """
+    quote = chr(0x2019)
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsUserGroupManager(
+        runner=runner, config=WindowsUserGroupManagerConfig(),
+    )
+    manager.set_password(user="al" + quote + "ice", password="newpw")
+    runner_script = runner.calls[0]["args"][-1]
+    testbase.assert_true(
+        "-Name 'al" + quote + quote + "ice'" in runner_script,
+    )
+    testbase.assert_equal(runner_script.count(quote), 2)
+    return
+
+
+def test_user_is_member_ignores_case():
+    """
+        MYT-878: Windows account names are case-insensitive; ``Alice``
+        is a member when the group lists ``MACHINE\\alice``.
+    """
+    runner = _MockCommandRunner()
+    runner.results[tuple(_group_exists_argv(name="qa"))] = RunResult(
+        exit_code=0,
+        stdout=_group_record_payload(name="qa"),
+        stderr="",
+    )
+    runner.results[tuple(_get_localgroupmember_argv(group="qa"))] = RunResult(
+        exit_code=0,
+        stdout=json.dumps([{"Name": "MACHINE\\alice"}]),
+        stderr="",
+    )
+    manager = WindowsUserGroupManager(
+        runner=runner, config=WindowsUserGroupManagerConfig(),
+    )
+    result = manager.add_to_group(user="Alice", group="qa")
+    testbase.assert_equal(result.status, WindowsUserGroupActionStatus.SKIPPED)
+    add_calls = [
+        c for c in runner.calls
+        if "Add-LocalGroupMember" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(add_calls), 0)
     return

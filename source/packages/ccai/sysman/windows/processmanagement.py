@@ -89,6 +89,10 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import (
+    ps_escape_single_quoted,
+    ps_windows_command_line_expression,
+)
 
 
 # ----------------------------------------------------------------------
@@ -345,7 +349,11 @@ class WindowsProcessManager(BaseFeatureManager):
                 "Get-Process -IncludeUserName | "
                 "Where-Object {{ $_.UserName -eq '{}' }} | "
                 "Select-Object {} {}"
-                .format(owner, _LIST_SELECT_FIELDS, _CONVERT_TO_JSON)
+                .format(
+                    _escape_single_quote(text=owner),
+                    _LIST_SELECT_FIELDS,
+                    _CONVERT_TO_JSON,
+                )
             )
 
         command = self._build_powershell_argv(script=script)
@@ -415,7 +423,11 @@ class WindowsProcessManager(BaseFeatureManager):
         script = (
             "Get-Process -Name '{}' -ErrorAction SilentlyContinue | "
             "Select-Object {} {}"
-            .format(name, _LIST_SELECT_FIELDS, _CONVERT_TO_JSON)
+            .format(
+                _escape_single_quote(text=name),
+                _LIST_SELECT_FIELDS,
+                _CONVERT_TO_JSON,
+            )
         )
         command = self._build_powershell_argv(script=script)
         run_result = self._runner.run(list(command), elevated=False)
@@ -668,15 +680,27 @@ class WindowsProcessManager(BaseFeatureManager):
                       ``pid`` populated on SUCCESS.
         """
         script_parts: list = ["Start-Process"]
-        script_parts.append("-FilePath '{}'".format(spec.executable))
+        script_parts.append(
+            "-FilePath '{}'".format(
+                _escape_single_quote(text=spec.executable),
+            ),
+        )
         if len(spec.args) > 0:
+            # Start-Process joins the -ArgumentList elements with a
+            # space and adds no quoting, so each element is quoted by
+            # the Windows command-line rules first; an argument with a
+            # space would otherwise reach the program split in two.
             joined_args = ",".join(
-                "'{}'".format(_escape_single_quote(text=str(arg)))
+                ps_windows_command_line_expression(arguments=[arg])
                 for arg in spec.args
             )
             script_parts.append("-ArgumentList @({})".format(joined_args))
         if spec.working_dir is not None:
-            script_parts.append("-WorkingDirectory '{}'".format(spec.working_dir))
+            script_parts.append(
+                "-WorkingDirectory '{}'".format(
+                    _escape_single_quote(text=spec.working_dir),
+                ),
+            )
         script_parts.append("-PassThru")
         script_parts.append("| Select-Object Id")
         script_parts.append(_CONVERT_TO_JSON)
@@ -1088,7 +1112,7 @@ def _escape_single_quote(*, text: str) -> str:
         a literal quote (no backslashing); this helper applies that
         rule.
     """
-    rtnval = text.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=text)
     return rtnval
 
 

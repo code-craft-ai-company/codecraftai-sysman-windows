@@ -793,3 +793,34 @@ def test_set_parameter_runner_failure_becomes_failed_result():
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "Access is denied")
     return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_registry_path_with_quote_is_escaped():
+    """
+        MYT-013: a registry path / value name from the mapping table is
+        escaped before it is placed between single quotes.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="5\n", stderr=""),
+    )
+    custom_map = {
+        "test.quoted.entry": WindowsKernelParameterMappingEntry(
+            registry_path="HKLM:\\SOFTWARE\\O'Brien",
+            value_name="It's",
+            registry_type="DWord",
+            requires_reboot=False,
+        ),
+    }
+    config = WindowsKernelParameterManagerConfig(parameter_map=custom_map)
+    manager = WindowsKernelParameterManager(runner=runner, config=config)
+    manager.get_parameter(name="test.quoted.entry")
+    expected = _get_argv(
+        registry_path="HKLM:\\SOFTWARE\\O''Brien",
+        value_name="It''s",
+    )
+    testbase.assert_equal(runner.calls[0]["args"], expected)
+    return

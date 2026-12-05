@@ -395,8 +395,10 @@ def test_run_backup_now_dispatches_robocopy():
 
 def test_run_backup_now_dispatches_restic():
     """
-        run_backup_now with kind=RESTIC dispatches ``restic``
-        with ``--password-file=-`` and the passphrase on stdin.
+        run_backup_now with kind=RESTIC dispatches ``restic`` with
+        the passphrase in the child environment as ``RESTIC_PASSWORD``
+        (MYT-645, D38): never on the argv, never on stdin, and no
+        ``--password-file=-`` (restic has no stdin convention for it).
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -424,11 +426,13 @@ def test_run_backup_now_dispatches_restic():
     ]
     testbase.assert_equal(len(restic_calls), 1)
     script = restic_calls[0]["args"][4]
-    testbase.assert_true("--password-file=-" in script)
+    testbase.assert_true("--password-file" not in script)
     testbase.assert_true("backup" in script)
     testbase.assert_true("topsecret-passphrase" not in script)
+    testbase.assert_equal(restic_calls[0]["stdin"], None)
     testbase.assert_equal(
-        restic_calls[0]["stdin"], "topsecret-passphrase",
+        restic_calls[0]["env"],
+        {"RESTIC_PASSWORD": "topsecret-passphrase"},
     )
     return
 
@@ -494,8 +498,12 @@ def test_list_backups_parses_get_childitem_output():
 
 def test_restore_from_backup_invokes_wbadmin():
     """
-        restore_from_backup with kind=WBADMIN dispatches
-        ``wbadmin start recovery``.
+        restore_from_backup with kind=WBADMIN dispatches ``wbadmin
+        start recovery`` for the latest version reported by ``wbadmin
+        get versions`` (MYT-488, D38): ``-items`` are the job's
+        source paths, ``-recoveryTarget`` the target, ``-backupTarget``
+        with ``-machine`` the job's destination.  The job id is never
+        used as the version.
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -523,9 +531,73 @@ def test_restore_from_backup_invokes_wbadmin():
     ]
     testbase.assert_equal(len(wb_calls), 1)
     script = wb_calls[0]["args"][4]
-    testbase.assert_true("-version:'server-system'" in script)
-    testbase.assert_true("-itemType:File" in script)
-    testbase.assert_true(r"D:\restore" in script)
+    testbase.assert_true("server-system" not in script)
+    testbase.assert_true(
+        "wbadmin get versions '-backupTarget:{}'".format(spec.destination)
+        in script,
+    )
+    testbase.assert_true(
+        "[datetime]::ParseExact($_, 'MM/dd/yyyy-HH:mm', "
+        "[Globalization.CultureInfo]::InvariantCulture)" in script,
+    )
+    testbase.assert_true("Select-Object -Last 1" in script)
+    testbase.assert_true(
+        "wbadmin start recovery ('-version:' + $ccaiVersion) "
+        "'-itemType:File' "
+        "'-items:{items}' "
+        "'-backupTarget:{dest}' "
+        "('-machine:' + $env:COMPUTERNAME) "
+        "'-recoveryTarget:D:\\restore' "
+        "-recursive -quiet".format(
+            items=",".join(spec.source_paths), dest=spec.destination,
+        ) in script,
+    )
+    testbase.assert_true(script.endswith("exit $LASTEXITCODE"))
+    return
+
+
+def test_restore_from_backup_explicit_wbadmin_version():
+    """
+        MYT-488 (D38): an explicit ``version`` is restored as given
+        (no ``wbadmin get versions`` lookup); a value that is not in
+        wbadmin's ``MM/DD/YYYY-HH:MM`` form is rejected before any
+        command runs.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _make_spec_wbadmin()
+    _seed_get_content(
+        runner,
+        path=_spec_path(job_id=spec.id),
+        body=_serialise_spec(spec=spec),
+    )
+    manager = WindowsBackupRestoreManager(
+        runner=runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    result = manager.restore_from_backup(
+        job_id=spec.id, target=r"D:\restore", version="04/24/2026-12:00",
+    )
+    testbase.assert_equal(
+        result.status, WindowsBackupActionStatus.SUCCESS,
+    )
+    wb_calls = [
+        c for c in runner.calls
+        if len(c["args"]) == 5 and "wbadmin start recovery" in c["args"][4]
+    ]
+    testbase.assert_equal(len(wb_calls), 1)
+    script = wb_calls[0]["args"][4]
+    testbase.assert_true("$ccaiVersion = '04/24/2026-12:00'" in script)
+    testbase.assert_true("wbadmin get versions" not in script)
+
+    bad_runner = _MockCommandRunner()
+    bad_manager = WindowsBackupRestoreManager(
+        runner=bad_runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    bad = bad_manager.restore_from_backup(
+        job_id=spec.id, target=r"D:\restore", version="latest'; calc",
+    )
+    testbase.assert_equal(bad.status, WindowsBackupActionStatus.FAILED)
+    testbase.assert_equal(bad_runner.calls, [])
     return
 
 
@@ -603,8 +675,8 @@ def test_verify_backup_invokes_wbadmin_get_items():
 
 def test_verify_backup_invokes_restic_check():
     """
-        verify_backup with kind=RESTIC dispatches
-        ``restic check`` with the passphrase on stdin.
+        verify_backup with kind=RESTIC dispatches ``restic check``
+        with the passphrase in ``RESTIC_PASSWORD`` (MYT-645, D38).
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -633,9 +705,11 @@ def test_verify_backup_invokes_restic_check():
     testbase.assert_equal(len(restic_calls), 1)
     script = restic_calls[0]["args"][4]
     testbase.assert_true("check" in script)
-    testbase.assert_true("--password-file=-" in script)
+    testbase.assert_true("--password-file" not in script)
+    testbase.assert_equal(restic_calls[0]["stdin"], None)
     testbase.assert_equal(
-        restic_calls[0]["stdin"], "topsecret-passphrase",
+        restic_calls[0]["env"],
+        {"RESTIC_PASSWORD": "topsecret-passphrase"},
     )
     return
 
@@ -848,4 +922,268 @@ def test_action_result_carries_target_path():
 
     testbase.assert_equal(result.target_path, spec_path)
     testbase.assert_equal(result.job_id, spec.id)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def _run_robocopy_job(*, spec, default_result):
+    """
+        Persist ``spec`` in a fresh mock runner, run the job and
+        return ``(result, runner)``.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = default_result
+    _seed_get_content(
+        runner,
+        path=_spec_path(job_id=spec.id),
+        body=_serialise_spec(spec=spec),
+    )
+    manager = WindowsBackupRestoreManager(
+        runner=runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    result = manager.run_backup_now(job_id=spec.id)
+    rtnval = (result, runner)
+    return rtnval
+
+
+def _robocopy_script(*, runner) -> str:
+    """
+        Return the single Robocopy script the runner received.
+    """
+    scripts = [
+        c["args"][4] for c in runner.calls
+        if len(c["args"]) == 5 and "Robocopy" in c["args"][4]
+    ]
+    testbase.assert_equal(len(scripts), 1)
+    rtnval = scripts[0]
+    return rtnval
+
+
+def test_robocopy_exit_minus_one_is_not_success():
+    """
+        MYT-120: exit code -1 (the runner's code for a refused
+        elevation or a timeout) is below Robocopy's 0..7 success
+        range and must not be reported as SUCCESS.
+    """
+    result, _ = _run_robocopy_job(
+        spec=_make_spec_robocopy(),
+        default_result=RunResult(
+            exit_code=-1, stdout="", stderr="elevation refused",
+        ),
+    )
+    testbase.assert_equal(result.status, WindowsBackupActionStatus.FAILED)
+    return
+
+
+def test_robocopy_timed_out_is_not_success():
+    """
+        MYT-120: a timed-out run is not a success whatever its exit
+        code is.
+    """
+    result, _ = _run_robocopy_job(
+        spec=_make_spec_robocopy(),
+        default_result=RunResult(
+            exit_code=1, stdout="", stderr="", timed_out=True,
+        ),
+    )
+    testbase.assert_true(
+        result.status != WindowsBackupActionStatus.SUCCESS,
+    )
+    return
+
+
+def test_robocopy_script_exits_with_highest_exit_code():
+    """
+        MYT-120: ``powershell.exe -Command`` only reports 0 / 1 unless
+        the script exits explicitly, so the script tracks the highest
+        Robocopy exit code and ends with ``exit $rc``.
+    """
+    _, runner = _run_robocopy_job(
+        spec=_make_spec_robocopy(),
+        default_result=RunResult(exit_code=1, stdout="", stderr=""),
+    )
+    script = _robocopy_script(runner=runner)
+    testbase.assert_true(script.startswith("$rc = 0; "))
+    testbase.assert_true(
+        "if ($LASTEXITCODE -gt $rc) { $rc = $LASTEXITCODE }" in script,
+    )
+    testbase.assert_true(script.endswith("; exit $rc"))
+    return
+
+
+def test_robocopy_single_source_keeps_destination():
+    """
+        MYT-195: a job with one source mirrors it straight into the
+        destination (layout unchanged).
+    """
+    _, runner = _run_robocopy_job(
+        spec=_make_spec_robocopy(),
+        default_result=RunResult(exit_code=1, stdout="", stderr=""),
+    )
+    script = _robocopy_script(runner=runner)
+    testbase.assert_true(
+        "Robocopy 'C:\\Users\\Public\\Documents' "
+        "'D:\\Backups\\PublicDocs' /MIR" in script,
+    )
+    return
+
+
+def test_robocopy_multiple_sources_get_separate_destinations():
+    """
+        MYT-195: ``/MIR`` purges whatever is not in the source, so two
+        sources must not share one destination; each is mirrored into
+        its own sub-directory.
+    """
+    spec = WindowsBackupJobSpec(
+        id="two-sources",
+        kind=WindowsBackupKind.ROBOCOPY,
+        source_paths=["C:\\Data\\One", "C:\\Data\\Two"],
+        destination="D:\\Backups\\Set",
+    )
+    _, runner = _run_robocopy_job(
+        spec=spec,
+        default_result=RunResult(exit_code=1, stdout="", stderr=""),
+    )
+    script = _robocopy_script(runner=runner)
+    testbase.assert_true(
+        "Robocopy 'C:\\Data\\One' 'D:\\Backups\\Set\\One' /MIR" in script,
+    )
+    testbase.assert_true(
+        "Robocopy 'C:\\Data\\Two' 'D:\\Backups\\Set\\Two' /MIR" in script,
+    )
+    testbase.assert_true("'D:\\Backups\\Set' /MIR" not in script)
+    return
+
+
+def test_robocopy_paths_with_quote_are_escaped():
+    """
+        MYT-013: a path with an apostrophe is escaped inside the
+        single-quoted Robocopy arguments.
+    """
+    spec = WindowsBackupJobSpec(
+        id="quoted-path",
+        kind=WindowsBackupKind.ROBOCOPY,
+        source_paths=["C:\\Users\\O'Brien\\Docs"],
+        destination="D:\\Backups\\Docs",
+    )
+    _, runner = _run_robocopy_job(
+        spec=spec,
+        default_result=RunResult(exit_code=1, stdout="", stderr=""),
+    )
+    script = _robocopy_script(runner=runner)
+    testbase.assert_true("'C:\\Users\\O''Brien\\Docs'" in script)
+    testbase.assert_true("O'Brien" not in script)
+    return
+
+
+def test_invalid_job_id_is_rejected():
+    """
+        MYT-013: a job id is used in file names and scripts; one that
+        is not a plain identifier is refused before any command runs.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    manager = WindowsBackupRestoreManager(
+        runner=runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    result = manager.run_backup_now(job_id="x'; Remove-Item C:\\ -Recurse; '")
+    testbase.assert_equal(result.status, WindowsBackupActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "invalid job id")
+    testbase.assert_equal(len(runner.calls), 0)
+    return
+
+
+def _restic_calls(*, runner) -> list:
+    """
+        Return the recorded calls whose script starts with ``restic``.
+    """
+    rtnval = [
+        c for c in runner.calls
+        if len(c["args"]) == 5 and c["args"][4].startswith("restic ")
+    ]
+    return rtnval
+
+
+def test_restic_runtime_passphrase_keyword_reaches_restic():
+    """
+        MYT-121: the persisted spec only holds the redaction sentinel;
+        the passphrase given to the verb is what restic receives.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _make_spec_restic_encrypted()
+    persisted = _serialise_spec(spec=spec)
+    testbase.assert_true("topsecret-passphrase" not in persisted)
+    _seed_get_content(
+        runner, path=_spec_path(job_id=spec.id), body=persisted,
+    )
+    manager = WindowsBackupRestoreManager(
+        runner=runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    result = manager.run_backup_now(
+        job_id=spec.id, encryption_passphrase="runtime-secret",
+    )
+    testbase.assert_equal(result.status, WindowsBackupActionStatus.SUCCESS)
+    calls = _restic_calls(runner=runner)
+    testbase.assert_equal(len(calls), 1)
+    testbase.assert_equal(
+        calls[0]["env"], {"RESTIC_PASSWORD": "runtime-secret"},
+    )
+    testbase.assert_true("runtime-secret" not in calls[0]["args"][4])
+    testbase.assert_equal(calls[0]["stdin"], None)
+    return
+
+
+def test_restic_runtime_passphrase_from_config():
+    """
+        MYT-121: without the keyword the passphrase is taken from
+        ``config.encryption_passphrase``.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _make_spec_restic_encrypted()
+    _seed_get_content(
+        runner,
+        path=_spec_path(job_id=spec.id),
+        body=_serialise_spec(spec=spec),
+    )
+    config = WindowsBackupManagerConfig(
+        elevated=True, encryption_passphrase="config-secret",
+    )
+    testbase.assert_true("config-secret" not in repr(config))
+    manager = WindowsBackupRestoreManager(runner=runner, config=config)
+    result = manager.verify_backup(job_id=spec.id)
+    testbase.assert_equal(result.status, WindowsBackupActionStatus.SUCCESS)
+    calls = _restic_calls(runner=runner)
+    testbase.assert_equal(len(calls), 1)
+    testbase.assert_equal(
+        calls[0]["env"], {"RESTIC_PASSWORD": "config-secret"},
+    )
+    return
+
+
+def test_restic_redacted_passphrase_without_runtime_value_fails_fast():
+    """
+        MYT-121: with only the sentinel available the verb fails with
+        a reason and restic is not started (it would otherwise be fed
+        the sentinel as the passphrase).
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _make_spec_restic_encrypted()
+    _seed_get_content(
+        runner,
+        path=_spec_path(job_id=spec.id),
+        body=_serialise_spec(spec=spec),
+    )
+    manager = WindowsBackupRestoreManager(
+        runner=runner, config=WindowsBackupManagerConfig(elevated=True),
+    )
+    result = manager.run_backup_now(job_id=spec.id)
+    testbase.assert_equal(result.status, WindowsBackupActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "encryption passphrase required")
+    testbase.assert_equal(len(_restic_calls(runner=runner)), 0)
     return

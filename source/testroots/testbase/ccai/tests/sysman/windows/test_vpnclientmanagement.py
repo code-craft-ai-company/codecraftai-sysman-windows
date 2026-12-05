@@ -1244,3 +1244,103 @@ def test_install_msi_script_checks_exit_code():
     testbase.assert_true("ExitCode" in script)
     testbase.assert_true("exit $proc.ExitCode" in script)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_install_msi_script_secures_cache_dir_and_checks_signature():
+    """
+        MYT-026: the MSI cache directory is vetted (owner) and locked
+        down (ACL) before the download, and the MSI's Authenticode
+        signature is checked between the download and msiexec.
+    """
+    testbase.assert_equal(
+        WindowsVPNClientManagerConfig().verify_msi_signature, True,
+    )
+    manager = _make_manager(runner=_MockCommandRunner())
+    script = manager._render_install_msi_script(
+        msi_url="https://example/x.msi",
+        msi_path="C:\\cache\\x.msi",
+        cache_dir="C:\\cache",
+    )
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    testbase.assert_true("$ccaiDir = 'C:\\cache'; " in script)
+    testbase.assert_true(".GetOwner(" in script)
+    testbase.assert_true(
+        "New-Item -ItemType Directory -Path $ccaiDir | Out-Null" in script,
+    )
+    testbase.assert_true("icacls.exe $ccaiDir /inheritance:r" in script)
+    testbase.assert_true("/grant:r '*S-1-5-32-544:(OI)(CI)F'" in script)
+    testbase.assert_true("/grant:r '*S-1-5-18:(OI)(CI)F'" in script)
+
+    download_at = script.find("Invoke-WebRequest")
+    verify_at = script.find("Get-AuthenticodeSignature")
+    install_at = script.find("msiexec.exe")
+    testbase.assert_true(script.find("icacls.exe") < download_at)
+    testbase.assert_true(0 <= download_at < verify_at < install_at)
+    testbase.assert_true("if ($ccaiSig.Status -ne 'Valid')" in script)
+    testbase.assert_true("exit 13" in script)
+    return
+
+
+def test_install_msi_script_signature_check_can_be_disabled():
+    """
+        MYT-026 / D2: the signature check is on by default and has an
+        explicit opt-out; an expected signer adds a subject check.
+    """
+    manager = _make_manager(runner=_MockCommandRunner())
+    unchecked = manager._render_install_msi_script(
+        msi_url="https://example/x.msi",
+        msi_path="C:\\cache\\x.msi",
+        cache_dir="C:\\cache",
+        verify_signature=False,
+    )
+    testbase.assert_true("Get-AuthenticodeSignature" not in unchecked)
+    testbase.assert_true("exit $proc.ExitCode" in unchecked)
+
+    pinned = manager._render_install_msi_script(
+        msi_url="https://example/x.msi",
+        msi_path="C:\\cache\\x.msi",
+        cache_dir="C:\\cache",
+        verify_signature=True,
+        expected_signer="Example Publisher",
+    )
+    testbase.assert_true(
+        "SignerCertificate.Subject.IndexOf('Example Publisher'" in pinned,
+    )
+    return
+
+
+def test_stage_secret_file_script_creates_file_fresh_with_restricted_acl():
+    """
+        MYT-026: a secret is never written into a file that already
+        exists (it could belong to another user); the file is removed,
+        created anew and restricted to Administrators / SYSTEM before
+        the content is written.
+    """
+    manager = _make_manager(runner=_MockCommandRunner())
+    script = manager._render_stage_secret_file_script(
+        path="C:\\cache\\authkey",
+        body="tskey-example",
+        owned_directory="C:\\cache",
+    )
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    remove_at = script.find(
+        "Remove-Item -LiteralPath 'C:\\cache\\authkey' -Force",
+    )
+    create_at = script.find(
+        "New-Item -ItemType File -Path 'C:\\cache\\authkey'",
+    )
+    acl_at = script.find(
+        "icacls.exe 'C:\\cache\\authkey' /inheritance:r "
+        "/grant:r '*S-1-5-32-544:F' /grant:r '*S-1-5-18:F'",
+    )
+    testbase.assert_true(0 <= remove_at < create_at < acl_at)
+    write_fragment = manager._render_set_content_script(
+        path="C:\\cache\\authkey", body="tskey-example",
+    )
+    testbase.assert_true(script.endswith(write_fragment))
+    testbase.assert_true(acl_at < script.rfind(write_fragment))
+    return

@@ -116,9 +116,13 @@ matches the desired state.
    THE SYSTEM SHALL dispatch one ``Grant-SmbShareAccess -Name
    '<name>' -AccountName '<user>' -AccessRight <token> -Force``
    per principal in ``acl.read_users`` / ``acl.write_users`` /
-   ``acl.full_access_users`` and one ``Revoke-SmbShareAccess
-   -Name '<name>' -AccountName '<user>' -Force`` per principal in
-   ``acl.denied_users``.
+   ``acl.full_access_users``, one ``Block-SmbShareAccess -Name
+   '<name>' -AccountName '<user>' -Force`` per principal in
+   ``acl.denied_users``, one ``Revoke-SmbShareAccess -Name '<name>'
+   -AccountName '<user>' -Force`` per existing allow principal not
+   in the requested ACL, and one ``Unblock-SmbShareAccess`` per
+   existing deny principal no longer in ``acl.denied_users``
+   (MYT-249, D38; principals compared case-insensitively).
 2. WHEN the existing access map already matches the requested ACL
    (order-insensitive on principals per access right) THE SYSTEM
    SHALL return ``status=SKIPPED``.

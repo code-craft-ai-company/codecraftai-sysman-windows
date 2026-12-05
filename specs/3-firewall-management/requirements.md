@@ -34,7 +34,7 @@ firewall.
 1. WHEN the coordinator provides a service name and a valid profile `zone` THE SYSTEM
    SHALL resolve the service name to a `(port, protocol)` pair via a bundled services
    table and invoke `powershell.exe -NoProfile -Command "New-NetFirewallRule
-   -DisplayName 'codecraftai-svc-<service>' -Direction Inbound -Action Allow -Protocol
+   -DisplayName 'codecraftai-svc-<service>-<zone>' -Direction Inbound -Action Allow -Protocol
    <protocol> -LocalPort <port> -Profile <zone>"` via the command runner.
 2. WHEN the service name cannot be resolved via the bundled services table THE SYSTEM
    SHALL return a `WindowsFirewallActionResult` with status `FAILED` and a `detail`
@@ -64,8 +64,10 @@ permitted.
 
 1. WHEN the coordinator provides a service name and a valid profile `zone` THE SYSTEM
    SHALL invoke `powershell.exe -NoProfile -Command "Remove-NetFirewallRule
-   -DisplayName 'codecraftai-svc-<service>'"` (scoped to the target profile via
-   `-Profile` where supported by the cmdlet) via the command runner.
+   -DisplayName 'codecraftai-svc-<service>-<zone>'[, 'codecraftai-svc-<service>']"`
+   via the command runner: the zone is part of the rule name (MYT-492, D38), and a
+   rule named the old way (no zone) is removed too when its `Profile` contains
+   `zone`.
 2. WHEN `zone` is not a valid profile THE SYSTEM SHALL return a
    `WindowsFirewallActionResult` with status `FAILED` and a profile-validation
    `detail` message.
@@ -89,7 +91,7 @@ protocol in a Windows Firewall profile, so that traffic on that port is permitte
 
 1. WHEN the coordinator provides a port number, protocol, and valid profile `zone`
    THE SYSTEM SHALL invoke `powershell.exe -NoProfile -Command "New-NetFirewallRule
-   -DisplayName 'codecraftai-port-<port>-<protocol>' -Direction Inbound -Action Allow
+   -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>' -Direction Inbound -Action Allow
    -Protocol <protocol> -LocalPort <port> -Profile <zone>"` via the command runner.
 2. WHEN `zone` is not a valid profile THE SYSTEM SHALL return a
    `WindowsFirewallActionResult` with status `FAILED` and a profile-validation
@@ -116,7 +118,9 @@ permitted.
 
 1. WHEN the coordinator provides a port number, protocol, and valid profile `zone`
    THE SYSTEM SHALL invoke `powershell.exe -NoProfile -Command "Remove-NetFirewallRule
-   -DisplayName 'codecraftai-port-<port>-<protocol>'"` via the command runner.
+   -DisplayName 'codecraftai-port-<port>-<protocol>-<zone>'[,
+   'codecraftai-port-<port>-<protocol>']"` via the command runner (MYT-492, D38;
+   the old-style name only when that rule's `Profile` contains `zone`).
 2. WHEN `zone` is not a valid profile THE SYSTEM SHALL return a
    `WindowsFirewallActionResult` with status `FAILED` and a profile-validation
    `detail` message.

@@ -17,7 +17,10 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.certificateissuance import (
+    _days_until,
     WindowsCertIssuanceActionStatus,
     WindowsCertIssuanceManagerConfig,
     WindowsCertIssuanceQueryError,
@@ -882,4 +885,248 @@ def test_query_error_exception_is_constructible():
     rendered = str(err)
     testbase.assert_equal("list_certificates" in rendered, True)
     testbase.assert_equal("parser failed" in rendered, True)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def _request_script(*, config, spec):
+    """
+        Run request_certificate against a permissive mock runner and
+        return ``(result, runner)``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsCertificateIssuanceManager(runner=runner, config=config)
+    result = manager.request_certificate(spec=spec)
+    rtnval = (result, runner)
+    return rtnval
+
+
+def test_store_path_carries_cert_drive():
+    """
+        MYT-197: the configured store ``LocalMachine\\My`` is addressed
+        through the certificate provider (``Cert:\\LocalMachine\\My``)
+        by every verb; without the drive PowerShell would resolve it
+        against the current file-system directory.
+    """
+    spec = WindowsCertificateRequestSpec(
+        alias="web", common_name="example.com", key_length=2048,
+    )
+    result, runner = _request_script(
+        config=WindowsCertIssuanceManagerConfig(elevated=True), spec=spec,
+    )
+    testbase.assert_equal(result.status, WindowsCertIssuanceActionStatus.SUCCESS)
+    new_calls = [c for c in runner.calls if _is_new_self_signed(c["args"])]
+    testbase.assert_equal(len(new_calls), 1)
+    testbase.assert_true(
+        "-CertStoreLocation 'Cert:\\LocalMachine\\My'"
+        in new_calls[0]["args"][4],
+    )
+    for call in runner.calls:
+        script = call["args"][4]
+        if "Get-ChildItem" in script:
+            testbase.assert_true(
+                "Get-ChildItem -Path 'Cert:\\LocalMachine\\My'" in script,
+            )
+        testbase.assert_true("'LocalMachine\\My'" not in script)
+    return
+
+
+def test_store_path_with_drive_is_not_doubled():
+    """
+        MYT-197: a store that is configured with the drive is used as
+        it is.
+    """
+    runner = _MockCommandRunner()
+    config = WindowsCertIssuanceManagerConfig(
+        cert_store="Cert:\\CurrentUser\\My",
+    )
+    manager = WindowsCertificateIssuanceManager(runner=runner, config=config)
+    testbase.assert_equal(manager._store_path(), "Cert:\\CurrentUser\\My")
+    return
+
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config (or with a plain
+        FeatureConfig) the manager works on its own typed config with
+        every feature-specific default.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsCertificateIssuanceManager(runner=runner)
+    testbase.assert_true(
+        isinstance(manager._config, WindowsCertIssuanceManagerConfig),
+    )
+    testbase.assert_equal(manager._store_path(), "Cert:\\LocalMachine\\My")
+
+    widened = WindowsCertificateIssuanceManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(
+        isinstance(widened._config, WindowsCertIssuanceManagerConfig),
+    )
+    testbase.assert_equal(widened._config.dry_run, True)
+    testbase.assert_equal(widened._config.elevated, True)
+    return
+
+
+def test_days_until_parses_powershell_json_date():
+    """
+        MYT-490: Windows PowerShell 5.1 writes a DateTime as
+        ``"\\/Date(<ms>)\\/"``; after JSON decoding the value is
+        ``/Date(<ms>)/`` and must be understood.
+    """
+    target = datetime.now(tz=timezone.utc) + timedelta(days=10, hours=1)
+    ms_epoch = int(target.timestamp() * 1000)
+    decoded = json.loads('"\\/Date({})\\/"'.format(ms_epoch))
+    testbase.assert_equal(decoded, "/Date({})/".format(ms_epoch))
+    testbase.assert_equal(_days_until(not_after=decoded), 10)
+    testbase.assert_equal(
+        _days_until(not_after="\\/Date({})\\/".format(ms_epoch)), 10,
+    )
+    return
+
+
+def test_request_certificate_passes_validity_days():
+    """
+        MYT-809: spec.validity_days reaches New-SelfSignedCertificate
+        as -NotAfter.
+    """
+    spec = WindowsCertificateRequestSpec(
+        alias="web", common_name="example.com", validity_days=30,
+    )
+    _, runner = _request_script(
+        config=WindowsCertIssuanceManagerConfig(elevated=True), spec=spec,
+    )
+    new_calls = [c for c in runner.calls if _is_new_self_signed(c["args"])]
+    testbase.assert_equal(len(new_calls), 1)
+    testbase.assert_true(
+        "-NotAfter (Get-Date).AddDays(30)" in new_calls[0]["args"][4],
+    )
+    return
+
+
+def test_request_certificate_rejects_unsafe_key_algorithm():
+    """
+        MYT-809: key_algorithm is a bare token in the script, so
+        anything but an identifier is refused and nothing is issued.
+    """
+    spec = WindowsCertificateRequestSpec(
+        alias="web",
+        common_name="example.com",
+        key_algorithm="RSA; Remove-Item C:\\ -Recurse",
+    )
+    result, runner = _request_script(
+        config=WindowsCertIssuanceManagerConfig(elevated=True), spec=spec,
+    )
+    testbase.assert_equal(result.status, WindowsCertIssuanceActionStatus.FAILED)
+    new_calls = [c for c in runner.calls if _is_new_self_signed(c["args"])]
+    testbase.assert_equal(len(new_calls), 0)
+    for call in runner.calls:
+        testbase.assert_true("Remove-Item C:" not in call["args"][4])
+    return
+
+
+def test_alias_wildcard_characters_are_literal_in_lookup():
+    """
+        MYT-196 (D38): the alias is matched exactly against the
+        certificate's FriendlyName; the alias ``*`` must not select
+        every certificate in the store and no ``-like`` substring
+        match on the Subject is used.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsCertificateIssuanceManager(
+        runner=runner, config=WindowsCertIssuanceManagerConfig(elevated=True),
+    )
+    manager.revoke_certificate(alias="*")
+    lookups = [
+        c["args"][4] for c in runner.calls if "Where-Object" in c["args"][4]
+    ]
+    testbase.assert_true(len(lookups) >= 1)
+    for script in lookups:
+        testbase.assert_true("$_.FriendlyName -eq '*'" in script)
+        testbase.assert_true("-like" not in script)
+    return
+
+
+def test_alias_is_stored_in_friendly_name_and_selected_exactly():
+    """
+        MYT-196 (D38): request_certificate stores the alias in
+        FriendlyName; renew selects on FriendlyName (newest NotAfter
+        first) and re-applies it to the clone; import sets it on the
+        imported certificate.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsCertificateIssuanceManager(
+        runner=runner, config=WindowsCertIssuanceManagerConfig(elevated=True),
+    )
+    spec = WindowsCertificateRequestSpec(
+        alias="web", common_name="example.com",
+    )
+    manager.request_certificate(spec=spec)
+    new_calls = [c for c in runner.calls if _is_new_self_signed(c["args"])]
+    testbase.assert_equal(len(new_calls), 1)
+    testbase.assert_true("-Subject 'CN=example.com'" in new_calls[0]["args"][4])
+    testbase.assert_true("-FriendlyName 'web'" in new_calls[0]["args"][4])
+
+    record = _build_cert_record(
+        thumbprint=_FOO_THUMBPRINT,
+        subject="CN=example.com",
+        issuer="CN=example.com",
+        not_after=_near_expiry_iso(),
+    )
+    record["FriendlyName"] = "web"
+    renew_runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    renew_runner.predicate_results.append(
+        (_is_get_childitem,
+         RunResult(exit_code=0, stdout=json.dumps(record), stderr="")),
+    )
+    renew_manager = WindowsCertificateIssuanceManager(
+        runner=renew_runner,
+        config=WindowsCertIssuanceManagerConfig(elevated=True),
+    )
+    info = renew_manager.get_certificate(alias="web")
+    testbase.assert_true(info is not None)
+    renew_manager.renew_certificate(alias="web")
+    clone_calls = [
+        c for c in renew_runner.calls if _is_new_self_signed(c["args"])
+    ]
+    testbase.assert_equal(len(clone_calls), 1)
+    clone_script = clone_calls[0]["args"][4]
+    testbase.assert_true("$_.FriendlyName -eq 'web'" in clone_script)
+    testbase.assert_true("Sort-Object NotAfter -Descending" in clone_script)
+    testbase.assert_true("-CloneCert $cert -FriendlyName 'web'" in clone_script)
+
+    import_runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    import_runner.predicate_results.append(
+        (_is_thumbprint_probe, RunResult(exit_code=1, stdout="", stderr="")),
+    )
+    import_runner.predicate_results.append(
+        (_is_get_pfx_certificate,
+         RunResult(exit_code=0, stdout=_FOO_THUMBPRINT, stderr="")),
+    )
+    import_manager = WindowsCertificateIssuanceManager(
+        runner=import_runner,
+        config=WindowsCertIssuanceManagerConfig(elevated=True),
+    )
+    import_manager.import_certificate(path="C:\\tmp\\web.cer", alias="web")
+    import_calls = [
+        c for c in import_runner.calls if _is_import_cert(c["args"])
+    ]
+    testbase.assert_equal(len(import_calls), 1)
+    testbase.assert_true(
+        "$c.FriendlyName = 'web'" in import_calls[0]["args"][4],
+    )
     return

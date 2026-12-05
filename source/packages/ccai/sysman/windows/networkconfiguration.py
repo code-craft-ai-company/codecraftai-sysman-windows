@@ -65,6 +65,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -285,6 +286,86 @@ def _dotted_quad_to_prefix(*, netmask: str) -> int:
     return rtnval
 
 
+def _build_configure_interface_script(
+    *,
+    interface: str,
+    address: str,
+    prefix: int,
+    gateway: Optional[str],
+) -> str:
+    """
+        Build the ``configure_interface`` scriptblock: add the new
+        IPv4 address first, remove the interface's other IPv4
+        addresses only after that succeeded, then (when ``gateway``
+        is given) replace the interface's default route explicitly
+        (MYT-200, D38).  See
+        :meth:`WindowsNetworkConfigurationManager.configure_interface`.
+
+        Cmdlets per Microsoft's NetTCPIP documentation:
+        ``New-NetIPAddress`` / ``Remove-NetIPAddress`` (``-IPAddress``
+        given, so never the "remove every address" form),
+        ``Get-NetRoute`` / ``Remove-NetRoute`` / ``New-NetRoute`` with
+        ``-DestinationPrefix 0.0.0.0/0`` (the IPv4 default route).
+
+        :param interface: Interface alias.
+        :param address: New IPv4 address.
+        :param prefix: Prefix length.
+        :param gateway: Default gateway, or ``None`` to leave routes
+                        untouched.
+
+        :returns: The scriptblock text.
+    """
+    iface = _ps_escape_single_quoted(value=interface)
+    addr = _ps_escape_single_quoted(value=address)
+    statements: list[str] = [
+        "$ErrorActionPreference = 'Stop'",
+        (
+            "$cur = @(Get-NetIPAddress -InterfaceAlias '{iface}' "
+            "-AddressFamily IPv4 -ErrorAction SilentlyContinue)"
+        ).format(iface=iface),
+        (
+            "if (@($cur | Where-Object {{ $_.IPAddress -eq '{addr}' "
+            "-and $_.PrefixLength -eq {prefix} }}).Count -eq 0) {{ "
+            "if (@($cur | Where-Object {{ $_.IPAddress -eq '{addr}' }})"
+            ".Count -gt 0) {{ "
+            "Remove-NetIPAddress -InterfaceAlias '{iface}' "
+            "-IPAddress '{addr}' -Confirm:$false }}; "
+            "New-NetIPAddress -InterfaceAlias '{iface}' "
+            "-IPAddress '{addr}' -PrefixLength {prefix} | Out-Null }}"
+        ).format(iface=iface, addr=addr, prefix=int(prefix)),
+        (
+            "foreach ($old in @($cur | Where-Object {{ "
+            "$_.IPAddress -ne '{addr}' }} | ForEach-Object {{ "
+            "$_.IPAddress }} | Sort-Object -Unique)) {{ "
+            "Remove-NetIPAddress -InterfaceAlias '{iface}' "
+            "-IPAddress $old -Confirm:$false }}"
+        ).format(iface=iface, addr=addr),
+    ]
+    if gateway is not None:
+        gw = _ps_escape_single_quoted(value=gateway)
+        statements.append(
+            (
+                "$gw = @(Get-NetRoute -InterfaceAlias '{iface}' "
+                "-DestinationPrefix '0.0.0.0/0' "
+                "-ErrorAction SilentlyContinue)"
+            ).format(iface=iface),
+        )
+        statements.append(
+            (
+                "if ($gw.Count -eq 0 -or @($gw | Where-Object {{ "
+                "$_.NextHop -ne '{gw}' }}).Count -gt 0) {{ "
+                "Remove-NetRoute -InterfaceAlias '{iface}' "
+                "-DestinationPrefix '0.0.0.0/0' -Confirm:$false "
+                "-ErrorAction SilentlyContinue; "
+                "New-NetRoute -InterfaceAlias '{iface}' "
+                "-DestinationPrefix '0.0.0.0/0' -NextHop '{gw}' "
+                "| Out-Null }}"
+            ).format(iface=iface, gw=gw),
+        )
+    rtnval = "; ".join(statements)
+    return rtnval
+
+
 def _ps_escape_single_quoted(*, value: str) -> str:
     """
         Escape a string for inclusion inside PowerShell single quotes.
@@ -294,7 +375,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
         :returns: The escaped text suitable for embedding between
                   single quotes in a PowerShell scriptblock.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -814,16 +895,35 @@ class WindowsNetworkConfigurationManager(BaseFeatureManager):
         """
             Configure persistent IPv4 addressing for ``name``.
 
-            Renders a single PowerShell scriptblock that runs
-            ``Remove-NetIPAddress -InterfaceAlias <iface>
-            -Confirm:$false`` (best-effort cleanup) followed by
-            ``New-NetIPAddress -InterfaceAlias <iface> -IPAddress <ip>
-            -PrefixLength <N> -DefaultGateway <gw>``.  ``-DefaultGateway``
-            is omitted when ``gateway`` is ``None``.
+            Renders a single PowerShell scriptblock (run with
+            ``$ErrorActionPreference = 'Stop'``) that, in this order
+            (MYT-200, D38):
+
+            1. adds the new address with ``New-NetIPAddress
+               -InterfaceAlias <iface> -IPAddress <ip> -PrefixLength
+               <N>`` unless it is already present with that prefix (an
+               existing entry for the same address with another prefix
+               is removed first);
+            2. only after that succeeded, removes every other IPv4
+               address of the interface, one ``Remove-NetIPAddress
+               -InterfaceAlias <iface> -IPAddress <old>`` per address;
+            3. when ``gateway`` is given and the interface's default
+               route does not already point only at it, replaces the
+               default route explicitly: ``Remove-NetRoute
+               -InterfaceAlias <iface> -DestinationPrefix 0.0.0.0/0``
+               followed by ``New-NetRoute -InterfaceAlias <iface>
+               -DestinationPrefix 0.0.0.0/0 -NextHop <gw>``.  With
+               ``gateway=None`` the routes are left untouched.
+
+            A failure in step 1 stops the script before any existing
+            address is removed, so the interface is never left without
+            an address.
 
             Idempotent: when ``Get-NetIPAddress`` reports the desired
-            ``<address>/<prefix>`` already configured on the interface,
-            returns ``SKIPPED`` without touching state.
+            ``<address>/<prefix>`` already configured on the interface
+            and, when ``gateway`` is given, ``Get-NetRoute`` reports a
+            default route on the interface whose ``NextHop`` is
+            ``gateway``, returns ``SKIPPED`` without touching state.
 
             :param name: Interface alias.
             :param address: IPv4 address in dotted-quad form.
@@ -848,30 +948,12 @@ class WindowsNetworkConfigurationManager(BaseFeatureManager):
             )
             return failed
 
-        escaped_iface = _ps_escape_single_quoted(value=name)
-        escaped_address = _ps_escape_single_quoted(value=address)
-        if gateway is None:
-            new_fragment = (
-                "New-NetIPAddress -InterfaceAlias '{iface}' "
-                "-IPAddress '{addr}' -PrefixLength {prefix}"
-            ).format(iface=escaped_iface, addr=escaped_address, prefix=prefix)
-        else:
-            escaped_gateway = _ps_escape_single_quoted(value=gateway)
-            new_fragment = (
-                "New-NetIPAddress -InterfaceAlias '{iface}' "
-                "-IPAddress '{addr}' -PrefixLength {prefix} "
-                "-DefaultGateway '{gw}'"
-            ).format(
-                iface=escaped_iface,
-                addr=escaped_address,
-                prefix=prefix,
-                gw=escaped_gateway,
-            )
-        script = (
-            "Remove-NetIPAddress -InterfaceAlias '{iface}' "
-            "-Confirm:$false -ErrorAction SilentlyContinue; "
-            "{new_frag}"
-        ).format(iface=escaped_iface, new_frag=new_fragment)
+        script = _build_configure_interface_script(
+            interface=name,
+            address=address,
+            prefix=prefix,
+            gateway=gateway,
+        )
         command = self._build_powershell_argv(script=script)
 
         if self._config.dry_run:
@@ -883,9 +965,14 @@ class WindowsNetworkConfigurationManager(BaseFeatureManager):
             )
             return dry
 
-        if self._interface_already_has_address(
+        already_configured = self._interface_already_has_address(
             interface=name, address=address, prefix=prefix,
-        ):
+        )
+        if already_configured and gateway is not None:
+            already_configured = self._interface_has_default_gateway(
+                interface=name, gateway=gateway,
+            )
+        if already_configured:
             skipped = self._build_result(
                 status=WindowsNetworkActionStatus.SKIPPED,
                 interface=name,
@@ -1429,6 +1516,51 @@ class WindowsNetworkConfigurationManager(BaseFeatureManager):
             return rtnval
 
         rtnval = False
+        return rtnval
+
+    def _interface_has_default_gateway(
+        self,
+        *,
+        interface: str,
+        gateway: str,
+    ) -> bool:
+        """
+            Probe ``Get-NetRoute -InterfaceAlias <iface>
+            -DestinationPrefix 0.0.0.0/0`` and check whether the
+            interface's default route points at ``gateway`` (and at
+            nothing else).
+
+            :param interface: Interface alias.
+            :param gateway: Desired default gateway.
+
+            :returns: True when every default route of the interface
+                      has ``NextHop == gateway`` and there is at least
+                      one.
+        """
+        escaped = _ps_escape_single_quoted(value=interface)
+        script = (
+            "Get-NetRoute -InterfaceAlias '{}' "
+            "-DestinationPrefix '0.0.0.0/0' "
+            "| Select-Object DestinationPrefix, NextHop, "
+            "InterfaceAlias, RouteMetric "
+            "| ConvertTo-Json -Compress -Depth 5"
+        ).format(escaped)
+        command = self._build_powershell_argv(script=script)
+
+        run_result = self._runner.run(list(command), elevated=False)
+        if run_result.exit_code != 0:
+            rtnval = False
+            return rtnval
+
+        routes = _parse_get_netroute(text=run_result.stdout)
+        if len(routes) == 0:
+            rtnval = False
+            return rtnval
+        for route in routes:
+            if route.next_hop != gateway:
+                rtnval = False
+                return rtnval
+        rtnval = True
         return rtnval
 
     def _route_exists(self, *, dest: str) -> bool:

@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.kdumpmanagement import (
     WindowsKdumpActionStatus,
     WindowsKdumpManager,
@@ -555,4 +557,34 @@ def test_list_recent_dumps_raises_on_unexpected_failure():
     except WindowsKdumpQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsKdumpManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsKdumpManagerConfig))
+    testbase.assert_equal(manager._config, WindowsKdumpManagerConfig())
+
+    widened = WindowsKdumpManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsKdumpManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsKdumpManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsKdumpManagerConfig(elevated=True)
+    kept = WindowsKdumpManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
     return

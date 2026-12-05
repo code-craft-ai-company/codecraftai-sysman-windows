@@ -38,16 +38,16 @@
     PowerShell 7+.
 
     Password handling:
-        Plaintext passwords appear inside the PowerShell scriptblock
-        passed to ``-Command`` (wrapped in
-        ``ConvertTo-SecureString -AsPlainText -Force '<pw>'``).  The
-        argv recorded on the result is sanitised: every
-        ``ConvertTo-SecureString -AsPlainText -Force '...'`` literal
-        password value is replaced with the literal ``"<redacted>"``
-        before the argv is captured on
-        :class:`WindowsUserGroupActionResult`, so the plaintext password
-        never leaks into audit captures.  This mirrors macOS's
-        :class:`MacosUserGroupManager` redaction contract.
+        Plaintext passwords never appear on the argv (MYT-250, D38).
+        The scriptblock reads the password from the runner's ``stdin``
+        channel as ``ConvertTo-SecureString -AsPlainText -Force
+        ([Console]::In.ReadLine())`` and the plaintext is passed as the
+        runner's ``stdin`` payload (the same route as
+        :mod:`ccai.sysman.windows.certificateissuance`), so it is not
+        visible in the process command line or in the argv the runner
+        aspects record.  The recorded argv is still passed through the
+        ``<redacted>`` sanitiser as a defence in depth.  A password is
+        read up to the first line break.
 """
 
 import json
@@ -64,6 +64,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -78,6 +79,15 @@ _PS_COMMAND = "-Command"
 # Sentinel placed into the recorded argv anywhere a password value
 # would otherwise appear.
 _REDACTED = "<redacted>"
+
+# Prelude that reads the plaintext password from the runner's stdin
+# channel (MYT-250, D38) so it never appears on the powershell.exe
+# command line.  ``[Console]::In`` is the process's standard input
+# (.NET ``System.Console.In``); the runner feeds the password there.
+_STDIN_SECURE_STRING_PRELUDE = (
+    "$pw = ConvertTo-SecureString -AsPlainText -Force "
+    "([Console]::In.ReadLine()); "
+)
 
 # Pattern used by :func:`_sanitise_script_passwords` to locate
 # ``ConvertTo-SecureString -AsPlainText -Force '<pw>'`` invocations
@@ -178,10 +188,11 @@ class WindowsUserChanges:
         :param full_name: New ``-FullName`` value (``Set-LocalUser``).
         :param description: New ``-Description`` value
                             (``Set-LocalUser``).
-        :param password: New plaintext password.  When set, a
-                         ``ConvertTo-SecureString -AsPlainText -Force``
-                         wrap is emitted and the resulting SecureString
-                         is passed to ``Set-LocalUser -Password``.
+        :param password: New plaintext password.  When set, it is
+                         delivered on the runner's ``stdin``, read by
+                         ``ConvertTo-SecureString -AsPlainText -Force
+                         ([Console]::In.ReadLine())`` and passed to
+                         ``Set-LocalUser -Password``.
         :param account_never_expires: When set, controls the
                                       ``-AccountNeverExpires`` flag on
                                       ``Set-LocalUser``.
@@ -330,7 +341,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
         :returns: The escaped text suitable for embedding between
                   single quotes in a PowerShell scriptblock.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -679,18 +690,18 @@ class WindowsUserGroupManager(BaseFeatureManager):
         """
             Create a local user via ``New-LocalUser``.
 
-            When ``spec.password`` is set, the password is wrapped via
-            ``ConvertTo-SecureString -AsPlainText -Force '<pw>'`` inside
-            the same scriptblock and passed to ``-Password``; otherwise
+            When ``spec.password`` is set, the password is delivered on
+            the runner's ``stdin``, read with ``ConvertTo-SecureString
+            -AsPlainText -Force ([Console]::In.ReadLine())`` inside the
+            same scriptblock and passed to ``-Password``; otherwise
             ``-NoPassword`` is emitted.  When ``spec.groups`` is set,
             each group is added via a chained ``Add-LocalGroupMember``
             call after the create.  Idempotent: skipped when
             ``Get-LocalUser -Name <name>`` already succeeds.
 
-            The recorded ``command`` field on the returned result has
-            every embedded plaintext password replaced with
-            ``"<redacted>"`` so the password never leaks into audit
-            captures.
+            The password never appears on the argv, so neither the
+            process command line nor the recorded ``command`` field
+            carries it.
 
             :param spec: The :class:`WindowsUserSpec` describing the
                          user.
@@ -724,6 +735,7 @@ class WindowsUserGroupManager(BaseFeatureManager):
             full_command=full_command,
             recorded_command=recorded_command,
             name=spec.name,
+            stdin=spec.password,
         )
         return rtnval
 
@@ -783,8 +795,9 @@ class WindowsUserGroupManager(BaseFeatureManager):
 
             The recorded ``command`` field on the returned result is
             the FIRST emitted argv (or, when nothing needed changing,
-            an empty list); embedded plaintext passwords are
-            ``<redacted>``.  ``detail`` always carries the user's name.
+            an empty list); a password change is delivered on the
+            runner's ``stdin`` and never appears on the argv.
+            ``detail`` always carries the user's name.
 
             :param name: The current login name to modify.
             :param changes: The :class:`WindowsUserChanges` describing
@@ -839,9 +852,15 @@ class WindowsUserGroupManager(BaseFeatureManager):
 
         last_run = None
         for full_command in plan:
+            # Only the Set-LocalUser step that carries the stdin prelude
+            # consumes the password; every other step gets no stdin.
+            step_stdin: Optional[str] = None
+            if _STDIN_SECURE_STRING_PRELUDE in full_command[-1]:
+                step_stdin = changes.password
             this_run = self._runner.run(
                 list(full_command),
                 elevated=self._config.elevated,
+                stdin=step_stdin,
             )
             last_run = this_run
             if this_run.exit_code != 0:
@@ -882,12 +901,12 @@ class WindowsUserGroupManager(BaseFeatureManager):
         """
             Reset ``user``'s password via ``Set-LocalUser -Password``.
 
-            Renders a single PowerShell scriptblock that wraps
-            ``password`` with ``ConvertTo-SecureString -AsPlainText
-            -Force '<pw>'`` and passes the resulting SecureString to
-            ``Set-LocalUser -Password``.  The recorded argv replaces
-            every embedded plaintext password with ``"<redacted>"`` so
-            the plaintext password never lands in audit captures.  No
+            Renders a single PowerShell scriptblock that reads
+            ``password`` from the runner's ``stdin`` with
+            ``ConvertTo-SecureString -AsPlainText -Force
+            ([Console]::In.ReadLine())`` and passes the resulting
+            SecureString to ``Set-LocalUser -Password``.  The plaintext
+            password never appears on the argv.  No
             idempotency guard — the current password hash is not
             externally observable.
 
@@ -916,6 +935,7 @@ class WindowsUserGroupManager(BaseFeatureManager):
             full_command=full_command,
             recorded_command=recorded_command,
             name=user,
+            stdin=password,
         )
         return rtnval
 
@@ -1433,10 +1453,7 @@ class WindowsUserGroupManager(BaseFeatureManager):
             new_user_fragments.append("-NoPassword")
             password_prelude = ""
         else:
-            escaped_pw = _ps_escape_single_quoted(value=spec.password)
-            password_prelude = (
-                "$pw = ConvertTo-SecureString -AsPlainText -Force '{}'; "
-            ).format(escaped_pw)
+            password_prelude = _STDIN_SECURE_STRING_PRELUDE
             new_user_fragments.append("-Password $pw")
 
         if spec.full_name is not None:
@@ -1490,11 +1507,10 @@ class WindowsUserGroupManager(BaseFeatureManager):
             :returns: The scriptblock text.
         """
         escaped_user = _ps_escape_single_quoted(value=user)
-        escaped_pw = _ps_escape_single_quoted(value=password)
         rtnval = (
-            "$pw = ConvertTo-SecureString -AsPlainText -Force '{pw}'; "
-            "Set-LocalUser -Name '{user}' -Password $pw"
-        ).format(pw=escaped_pw, user=escaped_user)
+            _STDIN_SECURE_STRING_PRELUDE
+            + "Set-LocalUser -Name '{user}' -Password $pw"
+        ).format(user=escaped_user)
         return rtnval
 
     def _build_add_to_group_command(
@@ -1595,10 +1611,7 @@ class WindowsUserGroupManager(BaseFeatureManager):
         prelude = ""
 
         if changes.password is not None:
-            escaped_pw = _ps_escape_single_quoted(value=changes.password)
-            prelude = (
-                "$pw = ConvertTo-SecureString -AsPlainText -Force '{}'; "
-            ).format(escaped_pw)
+            prelude = _STDIN_SECURE_STRING_PRELUDE
             fragments.append("-Password $pw")
 
         if changes.full_name is not None:
@@ -1668,11 +1681,9 @@ class WindowsUserGroupManager(BaseFeatureManager):
         prelude = ""
 
         if changes.password is not None:
-            # No idempotency probe for passwords.
-            escaped_pw = _ps_escape_single_quoted(value=changes.password)
-            prelude = (
-                "$pw = ConvertTo-SecureString -AsPlainText -Force '{}'; "
-            ).format(escaped_pw)
+            # No idempotency probe for passwords.  The password itself
+            # is delivered on stdin (see modify_user).
+            prelude = _STDIN_SECURE_STRING_PRELUDE
             set_fragments.append("-Password $pw")
 
         if (
@@ -1756,21 +1767,25 @@ class WindowsUserGroupManager(BaseFeatureManager):
         full_command: list[str],
         recorded_command: list[str],
         name: str,
+        stdin: Optional[str] = None,
     ) -> WindowsUserGroupActionResult:
         """
             Dispatch a user-scope write command and wrap its outcome.
 
             :param full_command: The argv actually sent to the runner
-                                 (may carry plaintext password).
+                                 (never carries a plaintext password).
             :param recorded_command: The argv recorded on the result
-                                     (passwords redacted).
+                                     (sanitised).
             :param name: The user name.
+            :param stdin: Optional ``stdin`` payload (the plaintext
+                          password read by the scriptblock).
 
             :returns: The :class:`WindowsUserGroupActionResult`.
         """
         run_result = self._runner.run(
             list(full_command),
             elevated=self._config.elevated,
+            stdin=stdin,
         )
         if run_result.exit_code == 0:
             mapped_status = WindowsUserGroupActionStatus.SUCCESS
@@ -2062,8 +2077,17 @@ class WindowsUserGroupManager(BaseFeatureManager):
             :param user: The login name to search for.
             :param group: The group name.
 
+            Windows account names are case-insensitive, so the
+            comparison is made on the case-folded bare names
+            (``Alice`` matches the member ``COMPUTER\\alice``).
+
             :returns: True when the user is a member.
         """
         members = self._enumerate_group_members(group=group)
-        rtnval = user in members
+        wanted = _strip_domain_prefix(raw_name=user).casefold()
+        rtnval = False
+        for member in members:
+            if member.casefold() == wanted:
+                rtnval = True
+                break
         return rtnval

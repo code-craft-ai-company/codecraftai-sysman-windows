@@ -61,6 +61,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -214,7 +215,9 @@ class WindowsPoolSpec:
         :param disks: Disk identifiers (disk numbers as strings).
                       Translated to ``-PhysicalDisks`` via
                       ``Get-PhysicalDisk -CanPool $True | Where-Object
-                      Number -in @(<disks>)``.
+                      DeviceId -in @('<disk>', ...)`` (MYT-650:
+                      ``MSFT_PhysicalDisk`` has no ``Number``; its
+                      ``DeviceId`` string carries the disk number).
         :param resiliency: Optional ``-ResiliencySettingName`` for
                            subsequent ``New-Volume`` calls in this
                            pool: ``"Mirror"``, ``"Parity"``, or
@@ -299,7 +302,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
     """
         Escape a string for inclusion inside PowerShell single quotes.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -465,7 +468,8 @@ class WindowsStorageManager(BaseFeatureManager):
             ConvertTo-Json -Compress -Depth 5``.
 
             The pool-membership flag is derived from
-            ``Get-PhysicalDisk | Select-Object Number, CanPool``: a
+            ``Get-PhysicalDisk | Select-Object DeviceId, CanPool``
+            (MYT-650): a
             disk that ``CanPool=False`` AND is reported as belonging to
             a pool by ``Get-StoragePool`` is treated as a member; a
             disk that ``CanPool=True`` is NOT a member.
@@ -715,7 +719,9 @@ class WindowsStorageManager(BaseFeatureManager):
             -FriendlyName <name>
             -StorageSubSystemFriendlyName 'Windows Storage*'
             -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object
-            Number -in @(<numbers>))``.
+            DeviceId -in @('<number>', ...))``.  ``Get-PhysicalDisk``
+            objects carry the disk number in the ``DeviceId`` string
+            property, not in ``Number`` (MYT-650, D38).
 
             Idempotent: when a pool with the same friendly name already
             exists, returns ``SKIPPED``.
@@ -730,7 +736,7 @@ class WindowsStorageManager(BaseFeatureManager):
             "-FriendlyName '{}' "
             "-StorageSubSystemFriendlyName '{}' "
             "-PhysicalDisks (Get-PhysicalDisk -CanPool $True | "
-            "Where-Object Number -in @({}))"
+            "Where-Object DeviceId -in @({}))"
         ).format(escaped_name, escaped_subsystem, disks_token)
         command = self._build_powershell_argv(script=script)
 
@@ -822,8 +828,8 @@ class WindowsStorageManager(BaseFeatureManager):
             -PhysicalDisks (Get-PhysicalDisk -SerialNumber ... | ...)``.
             ``disk_id`` is interpreted as a disk number (the
             Get-Disk-derived id); the script resolves to a
-            PhysicalDisk via ``Get-PhysicalDisk | Where-Object Number
-            -eq <n>``.
+            PhysicalDisk via ``Get-PhysicalDisk | Where-Object DeviceId
+            -eq '<n>'`` (MYT-650, D38).
 
             Idempotent: when the disk is already a member of
             ``pool_name``, returns ``SKIPPED``.
@@ -833,8 +839,8 @@ class WindowsStorageManager(BaseFeatureManager):
             "Add-PhysicalDisk "
             "-StoragePoolFriendlyName '{}' "
             "-PhysicalDisks (Get-PhysicalDisk | Where-Object "
-            "Number -eq {})"
-        ).format(escaped_pool, _disk_number_token(disk_id=disk_id))
+            "DeviceId -eq {})"
+        ).format(escaped_pool, _device_id_literal(disk_id=disk_id))
         command = self._build_powershell_argv(script=script)
 
         if self._config.dry_run:
@@ -886,9 +892,9 @@ class WindowsStorageManager(BaseFeatureManager):
             "Remove-PhysicalDisk "
             "-StoragePoolFriendlyName '{}' "
             "-PhysicalDisks (Get-PhysicalDisk | Where-Object "
-            "Number -eq {}) "
+            "DeviceId -eq {}) "
             "-Confirm:$false"
-        ).format(escaped_pool, _disk_number_token(disk_id=disk_id))
+        ).format(escaped_pool, _device_id_literal(disk_id=disk_id))
         command = self._build_powershell_argv(script=script)
 
         if self._config.dry_run:
@@ -1211,7 +1217,10 @@ class WindowsStorageManager(BaseFeatureManager):
     def _list_virtual_disks(self) -> list:
         """
             Probe ``Get-VirtualDisk`` for the friendly-name → pool /
-            size mapping used to attribute volumes to pools.
+            size mapping used to attribute volumes to pools.  The pool
+            is looked up with ``Get-StoragePool -VirtualDisk $_``
+            (MYT-650, D38; the documented association parameter) and
+            reported by its friendly name.
         """
         command = self._build_powershell_argv(
             script=(
@@ -1219,9 +1228,7 @@ class WindowsStorageManager(BaseFeatureManager):
                 "| Select-Object FriendlyName, Size, "
                 "ResiliencySettingName, HealthStatus, "
                 "@{Name='StoragePool';Expression={"
-                "(Get-StoragePool -Name "
-                "(Get-VirtualDiskToStoragePoolName "
-                "$_.FriendlyName))}} "
+                "(Get-StoragePool -VirtualDisk $_).FriendlyName}} "
                 "| ConvertTo-Json -Compress -Depth 5"
             ),
         )
@@ -1285,14 +1292,14 @@ class WindowsStorageManager(BaseFeatureManager):
     def _disk_in_pool(self, *, pool_name: str, disk_id: str) -> bool:
         """
             Return True when ``Get-PhysicalDisk
-            -StoragePoolFriendlyName <pool>`` reports a disk with the
-            given number.
+            -StoragePoolFriendlyName <pool>`` reports a disk whose
+            ``DeviceId`` is the given disk number (MYT-650).
         """
         escaped_pool = _ps_escape_single_quoted(value=pool_name)
         script = (
             "Get-PhysicalDisk "
             "-StoragePoolFriendlyName '{}' "
-            "| Select-Object Number "
+            "| Select-Object DeviceId "
             "| ConvertTo-Json -Compress -Depth 5"
         ).format(escaped_pool)
         command = self._build_powershell_argv(script=script)
@@ -1310,7 +1317,7 @@ class WindowsStorageManager(BaseFeatureManager):
         for record in records:
             if not isinstance(record, dict):
                 continue
-            number_field = record.get("Number")
+            number_field = record.get("DeviceId")
             if number_field is None:
                 continue
             try:
@@ -1329,13 +1336,14 @@ class WindowsStorageManager(BaseFeatureManager):
             -CanPool $false``: any disk that ``CanPool=False`` AND has
             a non-empty ``StoragePool`` association is treated as a
             pool member.  We use the simpler ``Get-PhysicalDisk |
-            Select-Object Number, CanPool`` shape because the
+            Select-Object DeviceId, CanPool`` shape because the
             cross-pool join is brittle on older PowerShell versions.
+            ``DeviceId`` is the physical disk's disk number (MYT-650).
         """
         command = self._build_powershell_argv(
             script=(
                 "Get-PhysicalDisk "
-                "| Select-Object Number, CanPool "
+                "| Select-Object DeviceId, CanPool "
                 "| ConvertTo-Json -Compress -Depth 5"
             ),
         )
@@ -1352,7 +1360,7 @@ class WindowsStorageManager(BaseFeatureManager):
         for record in records:
             if not isinstance(record, dict):
                 continue
-            number_field = record.get("Number")
+            number_field = record.get("DeviceId")
             can_pool = record.get("CanPool")
             if number_field is None:
                 continue
@@ -1443,14 +1451,27 @@ def _disk_number_token(*, disk_id: str) -> str:
     return rtnval
 
 
+def _device_id_literal(*, disk_id: str) -> str:
+    """
+        Render a disk-id as the single-quoted ``DeviceId`` string
+        literal ``Get-PhysicalDisk`` filters compare against
+        (MYT-650): ``'3'``.
+    """
+    rtnval = "'{}'".format(
+        _ps_escape_single_quoted(value=_disk_number_token(disk_id=disk_id)),
+    )
+    return rtnval
+
+
 def _render_disk_number_list(*, disks: list) -> str:
     """
-        Render a list of disk-id strings as a PowerShell array
-        literal: ``"0,1,2"``.
+        Render a list of disk-id strings as the elements of a
+        PowerShell array of ``DeviceId`` strings: ``"'0','1','2'"``
+        (MYT-650).
     """
     tokens: list = []
     for disk_id in disks:
-        token = _disk_number_token(disk_id=disk_id)
+        token = _device_id_literal(disk_id=disk_id)
         tokens.append(token)
     rtnval = ",".join(tokens)
     return rtnval

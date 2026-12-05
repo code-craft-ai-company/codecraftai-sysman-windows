@@ -46,7 +46,8 @@
     +---------------------+-----------------------------------------------+
     | ``remove_record``   | ``Remove-DnsServerResourceRecord              |
     |                     | -ZoneName '<zone>' -Name '<host>'             |
-    |                     | -RRType '<type>' -Force``.                    |
+    |                     | -RRType '<type>' -RecordData <data> -Force``  |
+    |                     | (only the record with that data; MYT-646).    |
     +---------------------+-----------------------------------------------+
     | ``list_records``    | ``Get-DnsServerResourceRecord                 |
     |                     | -ZoneName '<zone>'                            |
@@ -119,6 +120,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -287,10 +289,9 @@ class WindowsDnsRecordSpec:
                           CNAME  → target FQDN
                           MX     → exchange FQDN
                           TXT    → descriptive text
-                          SRV    → target FQDN (port goes
-                                   into a SRV-specific helper
-                                   that the pilot does NOT
-                                   yet expose)
+                          SRV    → target FQDN (priority /
+                                   weight / port in their own
+                                   fields)
                           PTR    → target FQDN
                           NS     → nameserver FQDN
         :param ttl: Optional TTL in seconds.  When set, the
@@ -299,12 +300,18 @@ class WindowsDnsRecordSpec:
         :param priority: Optional priority field for MX / SRV
                          records.  Maps to ``-Preference`` on
                          MX, ``-Priority`` on SRV.
+        :param weight: SRV weight (``-Weight``); default ``0``.
+                       Ignored for other types (MYT-646).
+        :param port: SRV port (``-Port``); default ``0``.  Ignored
+                     for other types (MYT-646).
     """
     name: str
     record_type: str
     value: str
     ttl: Optional[int] = None
     priority: Optional[int] = None
+    weight: int = 0
+    port: int = 0
 
 
 @dataclass
@@ -979,7 +986,7 @@ def _ps_quote(*, value: str) -> str:
     if value is None:
         rtnval = ""
         return rtnval
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -1125,12 +1132,14 @@ def _build_add_record_command(
             "Add-DnsServerResourceRecord -Srv "
             "-ZoneName '{zone}' -Name '{name}' "
             "-DomainName '{value}' -Priority {pri} "
-            "-Weight 0 -Port 0"
+            "-Weight {weight} -Port {port}"
         ).format(
             zone=zone_token,
             name=name_token,
             value=value_token,
             pri=int(priority_value),
+            weight=int(record.weight),
+            port=int(record.port),
         )
     elif record.record_type == "PTR":
         rtnval = (
@@ -1155,7 +1164,7 @@ def _build_add_record_command(
         ).format(
             zone=zone_token,
             name=name_token,
-            rtype=record.record_type,
+            rtype=_ps_quote(value=record.record_type),
             value=value_token,
         )
 
@@ -1175,6 +1184,18 @@ def _build_remove_record_command(
         Render the ``Remove-DnsServerResourceRecord``
         scriptblock for ``record``.
 
+        Passes ``-RecordData`` (a ``String[]``) so only the record
+        with the spec's data is removed, not every record of that
+        name and type (MYT-646, D38).  The data follows Microsoft's
+        ``Remove-DnsServerResourceRecord`` examples: one value for
+        single-value types (Example 3: ``-RecordData "10.17.1.41"`` for
+        an A record) and the RDATA fields in order for SRV (Example 4:
+        ``"0","10","1234","1.1.1.1."`` = priority, weight, port,
+        target).  MX follows the same RDATA order (preference,
+        exchange).  Host-name data (CNAME, MX, SRV, PTR, NS) is
+        given as an absolute name with a trailing dot, as in
+        Example 4.
+
         :param zone: The zone name.
         :param record: The :class:`WindowsDnsRecordSpec`.
 
@@ -1183,16 +1204,61 @@ def _build_remove_record_command(
     zone_token = _ps_quote(value=zone)
     name_token = _ps_quote(value=record.name)
     rrtype_token = _ps_quote(value=record.record_type)
+    data_fields = _remove_record_data_fields(record=record)
+    data_token = ",".join(
+        "'{}'".format(_ps_quote(value=field_value))
+        for field_value in data_fields
+    )
 
     rtnval = (
         "Remove-DnsServerResourceRecord "
         "-ZoneName '{zone}' -Name '{name}' "
-        "-RRType '{rtype}' -Force"
+        "-RRType '{rtype}' -RecordData {data} -Force"
     ).format(
         zone=zone_token,
         name=name_token,
         rtype=rrtype_token,
+        data=data_token,
     )
+    return rtnval
+
+
+# Record types whose data is a host name (MYT-646).
+_HOSTNAME_DATA_TYPES = frozenset({"CNAME", "MX", "SRV", "PTR", "NS"})
+
+
+def _remove_record_data_fields(*, record: WindowsDnsRecordSpec) -> list:
+    """
+        Return the ``-RecordData`` fields identifying ``record`` for
+        ``Remove-DnsServerResourceRecord`` (MYT-646).
+
+        :param record: The record spec.
+
+        :returns: The list of data strings.
+    """
+    value = record.value
+    if record.record_type in _HOSTNAME_DATA_TYPES and not value.endswith("."):
+        value = value + "."
+    if record.record_type == "SRV":
+        if record.priority is not None:
+            priority_value = record.priority
+        else:
+            priority_value = 0
+        rtnval = [
+            str(int(priority_value)),
+            str(int(record.weight)),
+            str(int(record.port)),
+            value,
+        ]
+        return rtnval
+    if record.record_type == "MX":
+        if record.priority is not None:
+            preference_value = record.priority
+        else:
+            preference_value = 10
+        rtnval = [str(int(preference_value)), value]
+        return rtnval
+    rtnval = [value]
     return rtnval
 
 
@@ -1405,6 +1471,15 @@ def _extract_record_data_text(*, record: dict) -> str:
             if isinstance(value_obj, list) and len(value_obj) > 0:
                 rtnval = str(value_obj[0])
                 return rtnval
+            if isinstance(value_obj, dict):
+                # ``IPv4Address`` / ``IPv6Address`` are
+                # ``System.Net.IPAddress`` objects; ConvertTo-Json
+                # writes one as an object whose text form is in
+                # ``IPAddressToString``.
+                address_text = value_obj.get("IPAddressToString")
+                if isinstance(address_text, str) and len(address_text) > 0:
+                    rtnval = address_text
+                    return rtnval
             rtnval = str(value_obj)
             return rtnval
     rtnval = ""

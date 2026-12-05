@@ -76,6 +76,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 _AUDITPOL = "auditpol"
@@ -1046,19 +1047,32 @@ def _build_get_winevent_script(
         rtnval = (
             "Get-WinEvent -LogName '{channel}' {filter} "
             "| ConvertTo-Json -Compress -Depth 5"
-        ).format(channel=channel, filter=query.raw_filter)
+        ).format(
+            channel=ps_escape_single_quoted(value=channel),
+            filter=query.raw_filter,
+        )
         return rtnval
 
     hashtable_parts: list = []
-    hashtable_parts.append("LogName='{}'".format(channel))
+    hashtable_parts.append(
+        "LogName='{}'".format(ps_escape_single_quoted(value=channel)),
+    )
     if query.event_id is not None:
         hashtable_parts.append("Id={}".format(query.event_id))
     if query.level is not None:
         hashtable_parts.append("Level={}".format(query.level))
     if query.since is not None and len(query.since) > 0:
-        hashtable_parts.append("StartTime='{}'".format(query.since))
+        hashtable_parts.append(
+            "StartTime='{}'".format(
+                ps_escape_single_quoted(value=query.since),
+            ),
+        )
     if query.until is not None and len(query.until) > 0:
-        hashtable_parts.append("EndTime='{}'".format(query.until))
+        hashtable_parts.append(
+            "EndTime='{}'".format(
+                ps_escape_single_quoted(value=query.until),
+            ),
+        )
 
     hashtable_body = ";".join(hashtable_parts)
 

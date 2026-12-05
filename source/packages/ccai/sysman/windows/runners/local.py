@@ -21,6 +21,7 @@
 """
 
 import ctypes
+import locale
 import logging
 import os
 import platform
@@ -89,12 +90,32 @@ class WindowsLocalRunnerConfig:
                                      manage elevation by another
                                      mechanism (e.g. JEA endpoints,
                                      scheduled tasks).
+        :param output_encoding: The encoding of the child's stdout /
+                                stderr and of the ``stdin`` payload.
+                                ``None`` (the default) uses
+                                :func:`locale.getpreferredencoding`,
+                                i.e. the ANSI code page on Windows.
+                                Console programs such as
+                                ``powershell.exe`` usually write
+                                redirected output in the OEM code
+                                page; set ``"oem"`` (or ``"utf-8"``
+                                when the scripts switch the console
+                                to UTF-8) to match.
+        :param decode_errors: How bytes that are not valid in
+                              ``output_encoding`` are handled.  The
+                              default ``"surrogateescape"`` keeps
+                              them (reversibly) and never raises;
+                              ``"replace"`` substitutes U+FFFD;
+                              ``"strict"`` raises
+                              :class:`UnicodeDecodeError`.
     """
 
     dry_run: bool = False
     merge_env_with_process: bool = True
     suppress_console_window: bool = True
     skip_elevation_check: bool = False
+    output_encoding: Optional[str] = None
+    decode_errors: str = "surrogateescape"
 
 
 class WindowsLocalCommandRunner:
@@ -432,6 +453,69 @@ class WindowsLocalCommandRunner:
         rtnval = no_window_flag
         return rtnval
 
+    def _resolve_output_encoding(self) -> str:
+        """
+            Return the encoding used for the child's output and input.
+
+            :returns: ``config.output_encoding`` when set, otherwise
+                      the locale's preferred encoding.
+        """
+        configured = self._config.output_encoding
+        if configured is not None and len(configured) > 0:
+            rtnval = configured
+            return rtnval
+        rtnval = locale.getpreferredencoding(False)
+        return rtnval
+
+    def _decode_output(self, *, data) -> str:
+        """
+            Decode captured child output.
+
+            Line endings are normalised to LF (CRLF and a lone CR
+            become LF), which is what the text mode of
+            :func:`subprocess.run` did before.
+
+            :param data: The captured ``bytes`` (text is returned
+                         unchanged).
+
+            :returns: The decoded text.
+        """
+        if isinstance(data, str):
+            rtnval = data
+            return rtnval
+        decoded = bytes(data).decode(
+            self._resolve_output_encoding(),
+            errors=self._config.decode_errors,
+        )
+        rtnval = decoded.replace("\r\n", "\n").replace("\r", "\n")
+        return rtnval
+
+    def _encode_input(self, *, text: str) -> bytes:
+        """
+            Encode a ``stdin`` payload with the output encoding.
+
+            LF is written as :data:`os.linesep`, as the text mode
+            of :func:`subprocess.run` did before.  A character
+            the encoding cannot represent raises
+            :class:`UnicodeEncodeError` (as before) unless
+            ``decode_errors`` is ``"replace"``: a payload may be a
+            secret, and a silently altered secret is worse than an
+            error.  Text that was decoded with ``"surrogateescape"``
+            round-trips.
+
+            :param text: The payload.
+
+            :returns: The encoded payload.
+        """
+        payload = text
+        if os.linesep != "\n":
+            payload = payload.replace("\n", os.linesep)
+        rtnval = payload.encode(
+            self._resolve_output_encoding(),
+            errors=self._config.decode_errors,
+        )
+        return rtnval
+
     def _invoke_subprocess(
         self,
         *,
@@ -449,6 +533,16 @@ class WindowsLocalCommandRunner:
             :class:`WindowsRunResult`.
         """
         creation_flags = self._resolve_creation_flags()
+
+        # The child is run in BYTES mode and its output is decoded
+        # here.  ``text=True`` would decode with the locale encoding
+        # and ``errors="strict"``, so one byte outside that code page
+        # (a localised message, a non-ASCII account name) would raise
+        # UnicodeDecodeError out of ``run``.
+        stdin_bytes: Optional[bytes] = None
+        if stdin is not None:
+            stdin_bytes = self._encode_input(text=stdin)
+
         try:
             proc = subprocess.run(
                 args,
@@ -456,23 +550,16 @@ class WindowsLocalCommandRunner:
                 env=env,
                 timeout=timeout,
                 capture_output=capture_output,
-                text=True,
-                input=stdin,
+                input=stdin_bytes,
                 creationflags=creation_flags,
             )
         except subprocess.TimeoutExpired as te:
             partial_stdout: str = ""
             partial_stderr: str = "Command timed out"
             if te.stdout is not None:
-                if isinstance(te.stdout, bytes):
-                    partial_stdout = te.stdout.decode(errors="replace")
-                else:
-                    partial_stdout = te.stdout
+                partial_stdout = self._decode_output(data=te.stdout)
             if te.stderr is not None:
-                if isinstance(te.stderr, bytes):
-                    partial_stderr = te.stderr.decode(errors="replace")
-                else:
-                    partial_stderr = te.stderr
+                partial_stderr = self._decode_output(data=te.stderr)
 
             timeout_result = WindowsRunResult(
                 exit_code=-1,
@@ -496,9 +583,9 @@ class WindowsLocalCommandRunner:
         stdout_text = ""
         stderr_text = ""
         if proc.stdout is not None:
-            stdout_text = proc.stdout
+            stdout_text = self._decode_output(data=proc.stdout)
         if proc.stderr is not None:
-            stderr_text = proc.stderr
+            stderr_text = self._decode_output(data=proc.stderr)
 
         if on_output is not None and len(stdout_text) > 0:
             on_output(stdout_text)

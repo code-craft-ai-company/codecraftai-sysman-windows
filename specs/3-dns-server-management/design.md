@@ -288,13 +288,16 @@ without a ttl fall back to the zone's default TTL.
 When `record.priority` is set on an MX record the manager
 emits `-Preference <int>` (the cmdlet's spelling); on SRV it
 emits `-Priority <int>`.  SRV records additionally carry
-`Weight` and `Port` fields the pilot sets to `0`/`0` — a
-follow-up will lift those into the spec.
+`-Weight <record.weight> -Port <record.port>` (spec fields,
+default `0`; MYT-646, D38).
 
 `remove_record` always dispatches the generic
 `Remove-DnsServerResourceRecord -RRType '<record_type>'
--Force` form because Windows does not ship type-specific
-remove cmdlets.
+-RecordData <data> -Force` form because Windows does not ship
+type-specific remove cmdlets; `-RecordData` limits the removal
+to the record with the spec's data (MYT-646, D38): the value for
+single-value types, priority/weight/port/target for SRV and
+preference/exchange for MX.
 
 ---
 
@@ -519,9 +522,6 @@ in this pilot.  They are recorded as follow-ups in
   client SKUs target a remote DNS server.  The pilot does
   NOT pass `-ComputerName` — operators use SSH-based
   runners or remote PowerShell sessions.
-- **SRV `Weight` / `Port` fields.**  The pilot sets both to
-  `0` / `0` for SRV records; a follow-up will surface them
-  on `WindowsDnsRecordSpec`.
 
 ---
 

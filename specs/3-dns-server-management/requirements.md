@@ -171,8 +171,12 @@ name.
    AND a matching record is present THE SYSTEM SHALL
    dispatch
    `Remove-DnsServerResourceRecord -ZoneName '<zone>' -Name
-   '<record.name>' -RRType '<record.record_type>' -Force`
-   through PowerShell.
+   '<record.name>' -RRType '<record.record_type>' -RecordData
+   <data> -Force` through PowerShell, where `<data>` identifies
+   only that record (MYT-646, D38): `'<value>'` for single-value
+   types, `'<priority>','<weight>','<port>','<target>.'` for SRV
+   and `'<preference>','<exchange>.'` for MX (host names with a
+   trailing dot).
 2. WHEN no matching record is present THE SYSTEM SHALL
    return `SKIPPED`.
 

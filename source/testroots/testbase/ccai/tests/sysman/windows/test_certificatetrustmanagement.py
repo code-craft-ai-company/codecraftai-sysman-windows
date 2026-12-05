@@ -18,6 +18,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.certificatetrustmanagement import (
     WindowsCertificateTrustManager,
     WindowsCertTrustActionStatus,
@@ -95,7 +97,8 @@ def _make_pem(*, der_bytes: bytes) -> str:
 
 def _expected_fingerprint(*, der_bytes: bytes) -> str:
     """
-        Compute the Windows canonical uppercase no-colon Thumbprint.
+        Compute the canonical uppercase no-colon SHA-256 fingerprint
+        (MYT-491: the public identifier, not the SHA-1 Thumbprint).
     """
     rtnval = hashlib.sha256(der_bytes).hexdigest().upper()
     return rtnval
@@ -150,14 +153,36 @@ def _read_source_script(*, path: str) -> str:
     return rtnval
 
 
+# MYT-491 (D38): the store is matched / listed by the SHA-256 of the
+# certificate's DER bytes (RawData), computed in PowerShell.
+_SHA256_EXPR = (
+    "([BitConverter]::ToString([Security.Cryptography.SHA256]::Create()"
+    ".ComputeHash($_.RawData)) -replace '-','')"
+)
+
+_SELECT = (
+    "Select-Object @{Name='Sha256';Expression={" + _SHA256_EXPR + "}},"
+    "Subject,Issuer,NotBefore,NotAfter,SerialNumber,PSPath,"
+    "EnhancedKeyUsageList"
+)
+
+
+def _where(*, fingerprint: str) -> str:
+    rtnval = (
+        "Where-Object {{ $_.RawData -and "
+        "(({sha} -eq '{fp}') -or ($_.Thumbprint -eq '{fp}')) }}"
+    ).format(sha=_SHA256_EXPR, fp=fingerprint)
+    return rtnval
+
+
 def _probe_script(*, store: str, fingerprint: str) -> str:
     rtnval = (
         "$ErrorActionPreference = 'Stop'; "
         "$found = Get-ChildItem -Path '{store}' "
-        "| Where-Object {{ $_.Thumbprint -eq '{fp}' }}; "
+        "| {where}; "
         "if ($null -eq $found) {{ exit 1 }} "
         "else {{ exit 0 }}"
-    ).format(store=store, fp=fingerprint)
+    ).format(store=store, where=_where(fingerprint=fingerprint))
     return rtnval
 
 
@@ -174,9 +199,9 @@ def _remove_script(*, store: str, fingerprint: str) -> str:
     rtnval = (
         "$ErrorActionPreference = 'Stop'; "
         "Get-ChildItem -Path '{store}' "
-        "| Where-Object {{ $_.Thumbprint -eq '{fp}' }} "
+        "| {where} "
         "| Remove-Item -Force"
-    ).format(store=store, fp=fingerprint)
+    ).format(store=store, where=_where(fingerprint=fingerprint))
     return rtnval
 
 
@@ -184,10 +209,9 @@ def _list_script(*, store: str) -> str:
     rtnval = (
         "$ErrorActionPreference = 'Stop'; "
         "Get-ChildItem -Path '{store}' "
-        "| Select-Object Thumbprint,Subject,Issuer,"
-        "NotBefore,NotAfter,SerialNumber,PSPath,EnhancedKeyUsageList "
+        "| {select} "
         "| ConvertTo-Json -Compress -Depth 5"
-    ).format(store=store)
+    ).format(store=store, select=_SELECT)
     return rtnval
 
 
@@ -195,17 +219,18 @@ def _details_script(*, store: str, fingerprint: str) -> str:
     rtnval = (
         "$ErrorActionPreference = 'Stop'; "
         "Get-ChildItem -Path '{store}' -Recurse "
-        "| Where-Object {{ $_.Thumbprint -eq '{fp}' }} "
-        "| Select-Object Thumbprint,Subject,Issuer,"
-        "NotBefore,NotAfter,SerialNumber,PSPath,EnhancedKeyUsageList "
+        "| {where} "
+        "| {select} "
         "| ConvertTo-Json -Compress -Depth 5"
-    ).format(store=store, fp=fingerprint)
+    ).format(
+        store=store, where=_where(fingerprint=fingerprint), select=_SELECT,
+    )
     return rtnval
 
 
 def _make_json_record(*, fingerprint: str) -> dict:
     rtnval = {
-        "Thumbprint": fingerprint,
+        "Sha256": fingerprint,
         "Subject": "CN=Foo CA, O=Foo Inc",
         "Issuer": "CN=Foo Root, O=Foo Inc",
         "NotBefore": "2024-01-01T00:00:00",
@@ -696,4 +721,92 @@ def test_failed_command_surfaces_stderr():
     testbase.assert_equal(result.status, WindowsCertTrustActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "access denied")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsCertificateTrustManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsCertTrustManagerConfig))
+    testbase.assert_equal(manager._config, WindowsCertTrustManagerConfig())
+
+    widened = WindowsCertificateTrustManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsCertTrustManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsCertTrustManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsCertTrustManagerConfig(elevated=True)
+    kept = WindowsCertificateTrustManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
+    return
+
+
+def test_sha256_is_the_identifier_for_add_remove_list_and_get():
+    """
+        MYT-491 (D38): SHA-256 is the public identifier everywhere.
+        The fingerprint add reports is what remove / get match in
+        PowerShell (SHA-256 of RawData), and list reports SHA-256, not
+        the store's SHA-1 Thumbprint.
+    """
+    sha1_thumbprint = hashlib.sha1(_DER_FOO).hexdigest().upper()
+    record = _make_json_record(fingerprint=_foo_fp())
+    record["Thumbprint"] = sha1_thumbprint
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[_ps_argv(
+        script=_list_script(store=_LOCALMACHINE_ROOT),
+    )] = RunResult(exit_code=0, stdout=json.dumps([record]), stderr="")
+    manager = WindowsCertificateTrustManager(
+        runner=runner,
+        config=WindowsCertTrustManagerConfig(elevated=True),
+    )
+    listed = manager.list_trusted_certs(store="system-ca")
+    testbase.assert_equal([i.fingerprint for i in listed], [_foo_fp()])
+    testbase.assert_equal(len(listed[0].fingerprint), 64)
+
+    result = manager.remove_trusted_cert(
+        store="system-ca", fingerprint=listed[0].fingerprint,
+    )
+    testbase.assert_equal(result.status, WindowsCertTrustActionStatus.SUCCESS)
+    remove_calls = [
+        c for c in runner.calls if "Remove-Item" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(remove_calls), 1)
+    script = remove_calls[0]["args"][-1]
+    testbase.assert_true(
+        "[Security.Cryptography.SHA256]::Create().ComputeHash($_.RawData)"
+        in script,
+    )
+    testbase.assert_true("-eq '{}'".format(_foo_fp()) in script)
+
+    # A record without the calculated Sha256 column is not reported
+    # under its SHA-1 Thumbprint.
+    legacy_runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    legacy = dict(record)
+    del legacy["Sha256"]
+    legacy_runner.results[_ps_argv(
+        script=_list_script(store=_LOCALMACHINE_ROOT),
+    )] = RunResult(exit_code=0, stdout=json.dumps([legacy]), stderr="")
+    legacy_manager = WindowsCertificateTrustManager(
+        runner=legacy_runner, config=WindowsCertTrustManagerConfig(),
+    )
+    testbase.assert_equal(
+        legacy_manager.list_trusted_certs(store="system-ca"), [],
+    )
     return

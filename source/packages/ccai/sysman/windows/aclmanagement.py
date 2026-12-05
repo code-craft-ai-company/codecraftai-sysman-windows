@@ -12,9 +12,12 @@
         * ``get_acl(path)`` -> ``Get-Acl '<path>' | Select-Object
           Owner,Group,Sddl,AccessToString | ConvertTo-Json
           -Compress -Depth 5`` parsed into a :class:`WindowsAclInfo`.
-        * ``set_acl(path, acl_spec)`` -> ``icacls '<path>' /reset``
-          followed by ``icacls '<path>' /grant[:r] '<principal>:(F)'``
-          per ACE.
+        * ``set_acl(path, acl_spec)`` -> ONE PowerShell script
+          (MYT-644, D38): ``Get-Acl``, re-enable inheritance and drop
+          every explicit rule (what ``icacls /reset`` did), one
+          ``AddAccessRule(FileSystemAccessRule(...))`` per ACE, then a
+          single ``Set-Acl -LiteralPath '<path>' -AclObject $acl``, so
+          the path never carries a half-applied ACL.
         * ``add_ace(path, principal, rights)`` -> ``icacls '<path>'
           /grant[:r] '<principal>:(<rights>)'`` (or ``/deny`` for
           deny ACEs).
@@ -83,6 +86,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -363,11 +367,15 @@ class WindowsAclManager(BaseFeatureManager):
         """
             Replace the full ACL on ``path`` with ``acl_spec``.
 
-            Implemented as ``icacls '<path>' /reset`` followed by
-            ``icacls '<path>' /grant[:r]`` (or ``/deny``) per ACE.
-            The ``:r`` suffix on ``/grant`` requests "replace"
-            semantics, which prevents merging with any inherited
-            duplicates that survive ``/reset``.
+            Implemented as one PowerShell script that applies the
+            whole ACL in a single ``Set-Acl`` call (MYT-644, D38; see
+            :func:`_build_set_acl_script`): the security descriptor
+            from ``Get-Acl`` is edited in memory (inheritance
+            re-enabled, explicit rules removed, one
+            ``FileSystemAccessRule`` added per ACE) and written once
+            with ``Set-Acl -LiteralPath -AclObject``.  Unlike the
+            earlier ``icacls /reset`` + one ``icacls`` per ACE, a
+            failure leaves the previous ACL in place.
 
             Skipped when the parsed current ACL matches `acl_spec`
             on the explicit (non-inherited) ACEs.
@@ -377,8 +385,6 @@ class WindowsAclManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsAclActionResult`.
         """
-        reset_command = [self._icacls_executable(), path, _ICACLS_RESET]
-
         for spec in acl_spec:
             unknown_tokens = _find_unknown_rights_tokens(rights=spec.rights)
             if len(unknown_tokens) > 0:
@@ -396,21 +402,14 @@ class WindowsAclManager(BaseFeatureManager):
                 )
                 return failed
 
-        rendered_aces: list = []
-        for spec in acl_spec:
-            rendered_aces.append(_render_icacls_ace_arguments(spec=spec))
+        command = self._build_powershell_argv(
+            script=_build_set_acl_script(path=path, acl_spec=acl_spec),
+        )
 
         if self._config.dry_run:
-            preview_command = list(reset_command)
-            for argv_tail in rendered_aces:
-                preview_command.append("&&")
-                preview_command.append(self._icacls_executable())
-                preview_command.append(path)
-                for token in argv_tail:
-                    preview_command.append(token)
             dry = self._build_result(
                 status=WindowsAclActionStatus.DRY_RUN,
-                command=preview_command,
+                command=command,
                 path=path,
             )
             return dry
@@ -426,55 +425,16 @@ class WindowsAclManager(BaseFeatureManager):
         ):
             skipped = self._build_result(
                 status=WindowsAclActionStatus.SKIPPED,
-                command=reset_command,
+                command=command,
                 path=path,
                 message="path ACL already matches the requested spec",
             )
             return skipped
 
-        reset_result = self._runner.run(
-            list(reset_command),
-            elevated=self._config.elevated,
+        rtnval = self._dispatch_acl_write(
+            command=command,
+            path=path,
         )
-        if reset_result.exit_code != 0:
-            failed = WindowsAclActionResult(
-                status=WindowsAclActionStatus.FAILED,
-                detail=path,
-                exit_code=reset_result.exit_code,
-                stdout=reset_result.stdout,
-                stderr=reset_result.stderr,
-                command=list(reset_command),
-                path=path,
-                message="icacls /reset failed before set",
-            )
-            return failed
-
-        last_result: Optional[WindowsAclActionResult] = None
-        for argv_tail in rendered_aces:
-            command = [self._icacls_executable(), path]
-            for token in argv_tail:
-                command.append(token)
-            step = self._dispatch_acl_write(
-                command=command,
-                path=path,
-            )
-            last_result = step
-            if step.status == WindowsAclActionStatus.FAILED:
-                return step
-
-        if last_result is None:
-            rtnval = WindowsAclActionResult(
-                status=WindowsAclActionStatus.SUCCESS,
-                detail=path,
-                exit_code=reset_result.exit_code,
-                stdout=reset_result.stdout,
-                stderr=reset_result.stderr,
-                command=list(reset_command),
-                path=path,
-            )
-            return rtnval
-
-        rtnval = last_result
         return rtnval
 
     def add_ace(
@@ -855,6 +815,33 @@ _RIGHTS_LETTER_MAP: dict = {
 }
 
 
+# Numeric values of ``System.Security.AccessControl.FileSystemRights``,
+# largest first (the order in which a combined value is decoded).
+# Where the enum has two names for one value (``ReadData`` /
+# ``ListDirectory`` ...) the file-oriented name is used.
+_FILE_SYSTEM_RIGHTS_VALUES: tuple = (
+    (2032127, "FullControl"),
+    (1048576, "Synchronize"),
+    (524288, "TakeOwnership"),
+    (262144, "ChangePermissions"),
+    (197055, "Modify"),
+    (131241, "ReadAndExecute"),
+    (131209, "Read"),
+    (131072, "ReadPermissions"),
+    (65536, "Delete"),
+    (278, "Write"),
+    (256, "WriteAttributes"),
+    (128, "ReadAttributes"),
+    (64, "DeleteSubdirectoriesAndFiles"),
+    (32, "ExecuteFile"),
+    (16, "WriteExtendedAttributes"),
+    (8, "ReadExtendedAttributes"),
+    (4, "AppendData"),
+    (2, "WriteData"),
+    (1, "ReadData"),
+)
+
+
 # Canonical ``[FileSystemRights]`` vocabulary accepted by this manager.
 # Mirrors the public enum surface of
 # ``System.Security.AccessControl.FileSystemRights``.  Unknown tokens
@@ -894,7 +881,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :param value: The raw string.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -1034,6 +1021,99 @@ def _render_icacls_ace_arguments(*, spec: WindowsAceSpec) -> list:
         raise ValueError(err_msg)
 
     rtnval = [verb, principal_token]
+    return rtnval
+
+
+# ``[System.Security.AccessControl.InheritanceFlags]`` value per
+# :class:`WindowsAceInheritance` (MYT-644).
+_INHERITANCE_FLAGS_TEXT: dict = {
+    WindowsAceInheritance.NONE: "None",
+    WindowsAceInheritance.OBJECT_INHERIT: "ObjectInherit",
+    WindowsAceInheritance.CONTAINER_INHERIT: "ContainerInherit",
+    WindowsAceInheritance.BOTH: "ContainerInherit, ObjectInherit",
+}
+
+
+def _build_set_acl_script(*, path: str, acl_spec: list) -> str:
+    """
+        Build the single-``Set-Acl`` script for ``set_acl`` (MYT-644,
+        D38).
+
+        Follows Microsoft's ``Set-Acl`` documentation (``Get-Acl`` ->
+        edit -> ``Set-Acl -AclObject``; ``SetAccessRuleProtection``;
+        ``FileSystemAccessRule``)::
+
+            $ErrorActionPreference = 'Stop'
+            $ccaiAcl = Get-Acl -LiteralPath '<path>'
+            $ccaiAcl.SetAccessRuleProtection($false, $true)
+            foreach ($ccaiRule in @($ccaiAcl.Access
+                | Where-Object { -not $_.IsInherited })) {
+                [void]$ccaiAcl.RemoveAccessRuleSpecific($ccaiRule) }
+            $ccaiAcl.AddAccessRule((New-Object
+                System.Security.AccessControl.FileSystemAccessRule(
+                '<principal>', [...FileSystemRights]'<rights>',
+                [...InheritanceFlags]'<flags>',
+                [...PropagationFlags]'None',
+                [...AccessControlType]'Allow|Deny')))   # per ACE
+            Set-Acl -LiteralPath '<path>' -AclObject $ccaiAcl
+
+        ``SetAccessRuleProtection($false, ...)`` re-enables
+        inheritance and removing the explicit rules leaves only the
+        inherited ones, which is the state ``icacls /reset`` produced
+        before the ACEs were granted.
+
+        :param path: The target path.
+        :param acl_spec: The :class:`WindowsAceSpec` list (rights
+                         tokens already validated).
+
+        :returns: The script text.
+    """
+    escaped_path = _ps_escape_single_quoted(value=path)
+    statements: list = [
+        "$ErrorActionPreference = 'Stop'",
+        "$ccaiAcl = Get-Acl -LiteralPath '{}'".format(escaped_path),
+        "$ccaiAcl.SetAccessRuleProtection($false, $true)",
+        (
+            "foreach ($ccaiRule in @($ccaiAcl.Access "
+            "| Where-Object { -not $_.IsInherited })) "
+            "{ [void]$ccaiAcl.RemoveAccessRuleSpecific($ccaiRule) }"
+        ),
+    ]
+    for spec in acl_spec:
+        if spec.permission == WindowsAcePermission.ALLOW:
+            control_type = "Allow"
+        elif spec.permission == WindowsAcePermission.DENY:
+            control_type = "Deny"
+        else:
+            err_msg = "Unknown WindowsAcePermission: {}".format(
+                spec.permission,
+            )
+            raise ValueError(err_msg)
+        inheritance = spec.inheritance
+        if inheritance is None:
+            inheritance = WindowsAceInheritance.NONE
+        statements.append(
+            (
+                "$ccaiAcl.AddAccessRule((New-Object "
+                "System.Security.AccessControl.FileSystemAccessRule("
+                "'{principal}', "
+                "[System.Security.AccessControl.FileSystemRights]'{rights}', "
+                "[System.Security.AccessControl.InheritanceFlags]'{flags}', "
+                "[System.Security.AccessControl.PropagationFlags]'None', "
+                "[System.Security.AccessControl.AccessControlType]'{ctype}')))"
+            ).format(
+                principal=_ps_escape_single_quoted(value=spec.principal),
+                rights=_ps_escape_single_quoted(
+                    value=", ".join(spec.rights),
+                ),
+                flags=_INHERITANCE_FLAGS_TEXT[inheritance],
+                ctype=control_type,
+            ),
+        )
+    statements.append(
+        "Set-Acl -LiteralPath '{}' -AclObject $ccaiAcl".format(escaped_path),
+    )
+    rtnval = "; ".join(statements)
     return rtnval
 
 
@@ -1180,13 +1260,15 @@ def _parse_ace_record(*, record: dict) -> Optional[WindowsAceInfo]:
     rights_raw = record.get("FileSystemRights")
     if isinstance(rights_raw, str):
         rights_text = rights_raw
-    elif isinstance(rights_raw, int):
-        # Rare: ConvertTo-Json sometimes emits the underlying enum
-        # value as an integer.  We leave these as the integer-as-
-        # string in the rights list so callers can still inspect
-        # them; idempotency comparisons across mixed shapes are
-        # therefore best-effort.
-        rights_text = str(rights_raw)
+    elif isinstance(rights_raw, int) and not isinstance(rights_raw, bool):
+        # ConvertTo-Json writes an enum as its underlying number
+        # unless -EnumsAsStrings is given (which Windows PowerShell
+        # 5.1 does not have), so this is the usual shape there.  The
+        # number is decoded into the same symbolic tokens the string
+        # form carries, so that the idempotency comparisons work.
+        rights_text = ", ".join(
+            _rights_tokens_from_mask(mask=rights_raw),
+        )
     else:
         rights_text = ""
 
@@ -1215,6 +1297,47 @@ def _parse_ace_record(*, record: dict) -> Optional[WindowsAceInfo]:
         inheritance=inheritance_value,
         is_inherited=inherited_flag,
     )
+    return rtnval
+
+
+def _rights_tokens_from_mask(*, mask: int) -> list:
+    """
+        Decode a numeric ``[FileSystemRights]`` value into its
+        symbolic tokens, the way the enum's own ``ToString()`` does:
+        the named values are taken from the largest down, each one
+        whose bits are all still present is named and its bits are
+        removed.  ``1245631`` gives ``["Modify", "Synchronize"]``.
+
+        A value with bits that no name covers (generic rights such as
+        ``0x10000000``) cannot be expressed in tokens; it is returned
+        as the number in text form, which is also what ``ToString()``
+        prints for it.
+
+        :param mask: The numeric rights value.
+
+        :returns: The list of tokens.
+    """
+    if mask == 0:
+        rtnval: list = []
+        return rtnval
+
+    remaining = mask
+    tokens: list = []
+    for token_value, token_name in _FILE_SYSTEM_RIGHTS_VALUES:
+        if (remaining & token_value) == token_value:
+            tokens.append(token_name)
+            remaining = remaining & ~token_value
+        if remaining == 0:
+            break
+
+    if remaining != 0:
+        rtnval = [str(mask)]
+        return rtnval
+
+    # Smallest value first, as ``ToString()`` prints them
+    # (``"Modify, Synchronize"``).
+    tokens.reverse()
+    rtnval = tokens
     return rtnval
 
 

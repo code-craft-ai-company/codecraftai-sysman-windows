@@ -166,6 +166,22 @@ def _route_for_dest_argv(dest: str) -> list:
     return rtnval
 
 
+def _iface_default_route_argv(name: str) -> list:
+    """
+        Argv for the per-interface default-gateway probe used by
+        configure_interface (MYT-200).
+    """
+    script = (
+        "Get-NetRoute -InterfaceAlias '{}' "
+        "-DestinationPrefix '0.0.0.0/0' "
+        "| Select-Object DestinationPrefix, NextHop, "
+        "InterfaceAlias, RouteMetric "
+        "| ConvertTo-Json -Compress -Depth 5"
+    ).format(name)
+    rtnval = _build_powershell_argv(script=script)
+    return rtnval
+
+
 def _default_route_argv() -> list:
     """
         Argv for the default-route discovery probe.
@@ -420,8 +436,9 @@ def test_get_interfaces_raises_on_get_netadapter_failure():
 
 def test_configure_interface_dispatches_remove_and_new():
     """
-        configure_interface dispatches the chained Remove-NetIPAddress
-        + New-NetIPAddress scriptblock.
+        MYT-200 (D38): configure_interface adds the new address first,
+        removes the other IPv4 addresses only after that, and replaces
+        the interface's default route explicitly.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -444,14 +461,81 @@ def test_configure_interface_dispatches_remove_and_new():
     )
     write_call = runner.calls[-1]
     expected_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$cur = @(Get-NetIPAddress -InterfaceAlias 'Ethernet0' "
+        "-AddressFamily IPv4 -ErrorAction SilentlyContinue); "
+        "if (@($cur | Where-Object { $_.IPAddress -eq '10.0.0.5' "
+        "-and $_.PrefixLength -eq 24 }).Count -eq 0) { "
+        "if (@($cur | Where-Object { $_.IPAddress -eq '10.0.0.5' })"
+        ".Count -gt 0) { "
         "Remove-NetIPAddress -InterfaceAlias 'Ethernet0' "
-        "-Confirm:$false -ErrorAction SilentlyContinue; "
+        "-IPAddress '10.0.0.5' -Confirm:$false }; "
         "New-NetIPAddress -InterfaceAlias 'Ethernet0' "
-        "-IPAddress '10.0.0.5' -PrefixLength 24 "
-        "-DefaultGateway '10.0.0.1'"
+        "-IPAddress '10.0.0.5' -PrefixLength 24 | Out-Null }; "
+        "foreach ($old in @($cur | Where-Object { "
+        "$_.IPAddress -ne '10.0.0.5' } | ForEach-Object { "
+        "$_.IPAddress } | Sort-Object -Unique)) { "
+        "Remove-NetIPAddress -InterfaceAlias 'Ethernet0' "
+        "-IPAddress $old -Confirm:$false }; "
+        "$gw = @(Get-NetRoute -InterfaceAlias 'Ethernet0' "
+        "-DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); "
+        "if ($gw.Count -eq 0 -or @($gw | Where-Object { "
+        "$_.NextHop -ne '10.0.0.1' }).Count -gt 0) { "
+        "Remove-NetRoute -InterfaceAlias 'Ethernet0' "
+        "-DestinationPrefix '0.0.0.0/0' -Confirm:$false "
+        "-ErrorAction SilentlyContinue; "
+        "New-NetRoute -InterfaceAlias 'Ethernet0' "
+        "-DestinationPrefix '0.0.0.0/0' -NextHop '10.0.0.1' | Out-Null }"
     )
     testbase.assert_equal(
         write_call["args"], _build_powershell_argv(script=expected_script),
+    )
+    script = write_call["args"][-1]
+    # The new address is added before any old address is removed.
+    testbase.assert_true(
+        script.index("New-NetIPAddress") < script.index("-IPAddress $old"),
+    )
+    testbase.assert_true("-DefaultGateway" not in script)
+    return
+
+
+def test_configure_interface_gateway_change_is_not_skipped():
+    """
+        MYT-200 (D38): the idempotency probe includes the gateway; a
+        call that only changes the gateway is dispatched, not SKIPPED.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    ip_payload = json.dumps([
+        {"InterfaceAlias": "Ethernet0", "IPAddress": "10.0.0.5",
+         "AddressFamily": 2, "PrefixLength": 24},
+    ])
+    runner.results[tuple(_ip_for_iface_argv("Ethernet0"))] = RunResult(
+        exit_code=0, stdout=ip_payload, stderr="",
+    )
+    route_payload = json.dumps([
+        {"DestinationPrefix": "0.0.0.0/0", "NextHop": "10.0.0.254",
+         "InterfaceAlias": "Ethernet0", "RouteMetric": 0},
+    ])
+    runner.results[tuple(_iface_default_route_argv("Ethernet0"))] = RunResult(
+        exit_code=0, stdout=route_payload, stderr="",
+    )
+    manager = WindowsNetworkConfigurationManager(
+        runner=runner,
+        config=WindowsNetworkConfigurationManagerConfig(),
+    )
+    result = manager.configure_interface(
+        name="Ethernet0",
+        address="10.0.0.5",
+        netmask="24",
+        gateway="10.0.0.1",
+    )
+    testbase.assert_equal(result.status, WindowsNetworkActionStatus.SUCCESS)
+    testbase.assert_true(
+        "New-NetRoute -InterfaceAlias 'Ethernet0' "
+        "-DestinationPrefix '0.0.0.0/0' -NextHop '10.0.0.1'"
+        in runner.calls[-1]["args"][-1],
     )
     return
 
@@ -482,6 +566,7 @@ def test_configure_interface_omits_default_gateway_when_none():
     )
     write_script = runner.calls[-1]["args"][-1]
     testbase.assert_equal("DefaultGateway" in write_script, False)
+    testbase.assert_equal("NetRoute" in write_script, False)
     testbase.assert_equal(
         "New-NetIPAddress -InterfaceAlias 'Ethernet0' "
         "-IPAddress '10.0.0.5' -PrefixLength 24" in write_script,
@@ -502,6 +587,14 @@ def test_configure_interface_skipped_when_already_set():
     ])
     runner.results[tuple(_ip_for_iface_argv("Ethernet0"))] = RunResult(
         exit_code=0, stdout=ip_payload, stderr="",
+    )
+    # MYT-200: the probe also checks the interface's default gateway.
+    route_payload = json.dumps([
+        {"DestinationPrefix": "0.0.0.0/0", "NextHop": "10.0.0.1",
+         "InterfaceAlias": "Ethernet0", "RouteMetric": 0},
+    ])
+    runner.results[tuple(_iface_default_route_argv("Ethernet0"))] = RunResult(
+        exit_code=0, stdout=route_payload, stderr="",
     )
     manager = WindowsNetworkConfigurationManager(
         runner=runner,

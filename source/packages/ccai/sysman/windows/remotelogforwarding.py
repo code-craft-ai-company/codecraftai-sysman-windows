@@ -67,6 +67,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -1140,9 +1141,9 @@ def _build_write_xml_script(
 
         :returns: The scriptblock string.
     """
-    escaped_dir = wec_subscription_dir.replace("'", "''")
-    escaped_path = xml_path.replace("'", "''")
-    escaped_body = xml_body.replace("'", "''")
+    escaped_dir = ps_escape_single_quoted(value=wec_subscription_dir)
+    escaped_path = ps_escape_single_quoted(value=xml_path)
+    escaped_body = ps_escape_single_quoted(value=xml_body)
 
     script_lines: list[str] = []
     script_lines.append(
@@ -1170,7 +1171,7 @@ def _build_read_xml_script(*, xml_path: str) -> str:
 
         :returns: The scriptblock string.
     """
-    escaped_path = xml_path.replace("'", "''")
+    escaped_path = ps_escape_single_quoted(value=xml_path)
     rtnval = (
         "if (Test-Path -Path '{0}') "
         "{{ Get-Content -Path '{0}' -Raw }} "
@@ -1188,7 +1189,7 @@ def _build_remove_xml_script(*, xml_path: str) -> str:
 
         :returns: The scriptblock string.
     """
-    escaped_path = xml_path.replace("'", "''")
+    escaped_path = ps_escape_single_quoted(value=xml_path)
     rtnval = (
         "if (Test-Path -Path '{0}') "
         "{{ Remove-Item -Path '{0}' -Force }}"
@@ -1215,8 +1216,8 @@ def _build_test_event_script(
 
         :returns: The scriptblock string.
     """
-    escaped_source = source.replace("'", "''")
-    escaped_message = message.replace("'", "''")
+    escaped_source = ps_escape_single_quoted(value=source)
+    escaped_message = ps_escape_single_quoted(value=message)
     script_lines: list[str] = []
     script_lines.append(
         "if (-not "

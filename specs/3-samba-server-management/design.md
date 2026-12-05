@@ -145,7 +145,7 @@ access map into line:
 | ``read_users`` | ``Grant-SmbShareAccess`` | ``Read`` |
 | ``write_users`` | ``Grant-SmbShareAccess`` | ``Change`` |
 | ``full_access_users`` | ``Grant-SmbShareAccess`` | ``Full`` |
-| ``denied_users`` | ``Revoke-SmbShareAccess`` | n/a |
+| ``denied_users`` | ``Block-SmbShareAccess`` (MYT-249; ``Revoke-SmbShareAccess`` removes allow entries of principals not requested, ``Unblock-SmbShareAccess`` deny entries no longer requested) | n/a |
 
 Idempotency: before dispatching, the manager probes
 ``Get-SmbShareAccess -Name '<name>' | ConvertTo-Json`` to build

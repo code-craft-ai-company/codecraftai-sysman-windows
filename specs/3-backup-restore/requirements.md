@@ -93,10 +93,10 @@ immediate risky change.
    PowerShell `Robocopy <source> <destination> /MIR /COPYALL /R:1 /W:1`
    per source path.
 3. WHEN the spec's `kind` is `RESTIC` THE SYSTEM SHALL invoke
-   `restic.exe --repo <destination> --password-file=- backup
-   <source_paths>` and forward the encryption passphrase via runner
-   stdin (`--password-file=-` is the Windows-flavoured equivalent of
-   `--password-file=/dev/stdin`).
+   `restic.exe --repo <destination> backup <source_paths>` and
+   forward the encryption passphrase in the child environment as
+   `RESTIC_PASSWORD` (MYT-645, D38; restic documents the variable as
+   a password source).
 4. WHEN dry-run mode is active THE SYSTEM SHALL NOT invoke any backend.
 5. WHEN the spec file does not exist on disk THE SYSTEM SHALL return
    `FAILED` with `detail="job not found"`.
@@ -138,15 +138,18 @@ recovered.
 
 1. WHEN the spec's `kind` is `WBADMIN` THE SYSTEM SHALL invoke
    `wbadmin start recovery -version:<version_id> -itemType:File
-   -items:<target> -recoveryTarget:<target> -quiet` through the runner
+   -items:<the job's source paths, comma-separated>
+   -backupTarget:<destination> -machine:<host>
+   -recoveryTarget:<target> -recursive -quiet` through the runner
    with `elevated=True`. The `<version_id>` is the most-recent version
-   reported by `wbadmin get versions` unless the caller pins one.
+   reported by `wbadmin get versions -backupTarget:<destination>`
+   unless the caller pins one with `version=` (MYT-488, D38).
 2. WHEN the spec's `kind` is `ROBOCOPY` THE SYSTEM SHALL invoke
    PowerShell `Robocopy <destination> <target> /MIR /COPYALL /R:1 /W:1`
    (reverse direction).
 3. WHEN the spec's `kind` is `RESTIC` THE SYSTEM SHALL invoke
-   `restic.exe --repo <destination> --password-file=- restore latest
-   --target <target>` and forward the passphrase via runner stdin.
+   `restic.exe --repo <destination> restore latest --target <target>`
+   and forward the passphrase as `RESTIC_PASSWORD` (MYT-645).
 4. WHEN dry-run mode is active THE SYSTEM SHALL NOT invoke any backend.
 5. WHEN the spec file does not exist on disk THE SYSTEM SHALL return
    `FAILED` with `detail="job not found"`.
@@ -167,7 +170,8 @@ relied on.
    items in the named version and a non-zero exit indicates a corrupt
    or missing version).
 2. WHEN the spec's `kind` is `RESTIC` THE SYSTEM SHALL invoke
-   `restic.exe --repo <destination> --password-file=- check`.
+   `restic.exe --repo <destination> check` (passphrase in
+   `RESTIC_PASSWORD`).
 3. WHEN the spec's `kind` is `ROBOCOPY` THE SYSTEM SHALL invoke
    PowerShell `Robocopy <source> <destination> /L /MIR /R:0 /W:0` as a
    best-effort verification (the `/L` flag makes Robocopy list-only
@@ -185,8 +189,9 @@ to encrypt or decrypt a `RESTIC` repository to never appear on argv.
 
 1. THE SYSTEM SHALL NEVER include `encryption_passphrase` as a
    positional or named argv token on any `restic.exe` command.
-2. THE SYSTEM SHALL deliver the passphrase via runner stdin and pass
-   `--password-file=-` on argv.
+2. THE SYSTEM SHALL deliver the passphrase in the child environment as
+   `RESTIC_PASSWORD` (runner `env=`; MYT-645, D38), never on argv or
+   stdin.
 3. THE SYSTEM SHALL exclude the passphrase from the recorded `command`
    field on every returned `WindowsBackupActionResult`.
 4. THE SYSTEM SHALL exclude the passphrase from any persisted on-disk

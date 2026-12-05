@@ -113,9 +113,9 @@ configuration.
 | `create_volume` | `(spec) → WindowsStorageActionResult` | Pool flow: `New-Volume -StoragePoolFriendlyName ... -Size ... -ResiliencySettingName ... -FileSystem ...`.  Partition flow: `New-Partition -DiskNumber ... -Size ... -AssignDriveLetter | Format-Volume -FileSystem ... -NewFileSystemLabel ... -Confirm:$false` |
 | `delete_volume` | `(volume_id) → WindowsStorageActionResult` | Drive letter: `Get-Partition -DriveLetter ... | Remove-Partition -Confirm:$false`.  Friendly name: `Remove-VirtualDisk -FriendlyName ... -Confirm:$false` |
 | `resize_volume` | `(volume_id, size_bytes) → WindowsStorageActionResult` | `Resize-Partition -DriveLetter ... -Size ...` |
-| `create_pool` | `(spec) → WindowsStorageActionResult` | `New-StoragePool -FriendlyName ... -StorageSubSystemFriendlyName 'Windows Storage*' -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object Number -in @(...))` |
+| `create_pool` | `(spec) → WindowsStorageActionResult` | `New-StoragePool -FriendlyName ... -StorageSubSystemFriendlyName 'Windows Storage*' -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object DeviceId -in @('...'))` |
 | `delete_pool` | `(pool_name) → WindowsStorageActionResult` | `Remove-StoragePool -FriendlyName ... -Confirm:$false` |
-| `add_to_pool` | `(pool_name, disk_id) → WindowsStorageActionResult` | `Add-PhysicalDisk -StoragePoolFriendlyName ... -PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq ...)` |
+| `add_to_pool` | `(pool_name, disk_id) → WindowsStorageActionResult` | `Add-PhysicalDisk -StoragePoolFriendlyName ... -PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq '...')` |
 | `remove_from_pool` | `(pool_name, disk_id) → WindowsStorageActionResult` | `Remove-PhysicalDisk -StoragePoolFriendlyName ... -PhysicalDisks (...) -Confirm:$false` |
 | `get_volume_info` | `(volume_id) → WindowsVolumeInfo \| None` | indexed lookup over `list_volumes()` |
 | `get_disk_info` | `(disk_id) → WindowsDiskInfo \| None` | indexed lookup over `list_disks()` |
@@ -271,9 +271,9 @@ matches Microsoft's Storage Spaces convention and the cross-OS contract
 | `delete_volume` (drive letter) | `Get-Partition -DriveLetter '...' | Remove-Partition -Confirm:$false` |
 | `delete_volume` (virtual disk) | `Remove-VirtualDisk -FriendlyName '...' -Confirm:$false` |
 | `resize_volume` | `Resize-Partition -DriveLetter '...' -Size <bytes>` |
-| `create_pool` | `New-StoragePool -FriendlyName '...' -StorageSubSystemFriendlyName '...' -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object Number -in @(<numbers>))` |
+| `create_pool` | `New-StoragePool -FriendlyName '...' -StorageSubSystemFriendlyName '...' -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object DeviceId -in @('<number>', ...))` |
 | `delete_pool` | `Remove-StoragePool -FriendlyName '...' -Confirm:$false` |
-| `add_to_pool` | `Add-PhysicalDisk -StoragePoolFriendlyName '...' -PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq <n>)` |
+| `add_to_pool` | `Add-PhysicalDisk -StoragePoolFriendlyName '...' -PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq '<n>')` |
 | `remove_from_pool` | `Remove-PhysicalDisk -StoragePoolFriendlyName '...' -PhysicalDisks (...) -Confirm:$false` |
 
 Every script is wrapped in
@@ -285,11 +285,11 @@ Every script is wrapped in
 | Operation | PowerShell script |
 |---|---|
 | `list_disks` (Get-Disk) | `Get-Disk | Select-Object Number, FriendlyName, Size, HealthStatus, OperationalStatus, PartitionStyle, SerialNumber, Model | ConvertTo-Json -Compress -Depth 5` |
-| `list_disks` (CanPool) | `Get-PhysicalDisk | Select-Object Number, CanPool | ConvertTo-Json -Compress -Depth 5` |
+| `list_disks` (CanPool) | `Get-PhysicalDisk | Select-Object DeviceId, CanPool | ConvertTo-Json -Compress -Depth 5` |
 | `list_volumes` (Get-Volume) | `Get-Volume | Select-Object DriveLetter, FileSystemLabel, FileSystemType, SizeRemaining, Size, HealthStatus, FileSystem | ConvertTo-Json -Compress -Depth 5` |
 | `list_volumes` (Get-VirtualDisk) | `Get-VirtualDisk | Select-Object FriendlyName, Size, ResiliencySettingName, HealthStatus, ... | ConvertTo-Json -Compress -Depth 5` |
 | `_pool_exists` | `Get-StoragePool -FriendlyName '...' -ErrorAction SilentlyContinue | Select-Object FriendlyName | ConvertTo-Json -Compress -Depth 5` |
-| `_disk_in_pool` | `Get-PhysicalDisk -StoragePoolFriendlyName '...' | Select-Object Number | ConvertTo-Json -Compress -Depth 5` |
+| `_disk_in_pool` | `Get-PhysicalDisk -StoragePoolFriendlyName '...' | Select-Object DeviceId | ConvertTo-Json -Compress -Depth 5` |
 
 All writes pass `elevated=True` when the config enables it.  Reads
 never elevate.
@@ -500,7 +500,7 @@ MUST dispatch a script whose body matches ``f"New-StoragePool
 
 *For any* `(pool_name=P, disk_id=D)`, `add_to_pool()` MUST dispatch
 ``f"Add-PhysicalDisk -StoragePoolFriendlyName '{P}' -PhysicalDisks
-(Get-PhysicalDisk | Where-Object Number -eq {D})"``.
+(Get-PhysicalDisk | Where-Object DeviceId -eq '{D}')"``.
 
 **Validates: Requirements 8.1**
 
@@ -508,7 +508,7 @@ MUST dispatch a script whose body matches ``f"New-StoragePool
 
 *For any* `(pool_name=P, disk_id=D)`, `remove_from_pool()` MUST
 dispatch ``f"Remove-PhysicalDisk -StoragePoolFriendlyName '{P}'
--PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq {D})
+-PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq '{D}')
 -Confirm:$false"``.
 
 **Validates: Requirements 9.1**

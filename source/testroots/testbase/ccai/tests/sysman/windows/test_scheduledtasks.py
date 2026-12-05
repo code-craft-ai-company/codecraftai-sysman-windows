@@ -271,17 +271,36 @@ def test_render_trigger_fragment_daily():
 def test_render_trigger_fragment_every_minutes():
     """
         ``every 5min`` renders to the ``-Once -RepetitionInterval``
-        fragment.
+        fragment with no ``-RepetitionDuration`` (MYT-648, D38: an
+        unset duration repeats indefinitely; ``[TimeSpan]::MaxValue``
+        is rejected by current Windows).
     """
     rtnval = _render_trigger_fragment(
         schedule_dict={"kind": "every", "unit": "Minutes", "amount": 5},
     )
     expected = (
         "New-ScheduledTaskTrigger -Once -At (Get-Date) "
-        "-RepetitionInterval (New-TimeSpan -Minutes 5) "
-        "-RepetitionDuration ([TimeSpan]::MaxValue)"
+        "-RepetitionInterval (New-TimeSpan -Minutes 5)"
     )
     testbase.assert_equal(rtnval, expected)
+    return
+
+
+def test_render_trigger_fragment_every_hours_has_no_repetition_duration():
+    """
+        MYT-648 (D38): the hourly form also omits
+        ``-RepetitionDuration`` (and never uses ``TimeSpan::MaxValue``).
+    """
+    rtnval = _render_trigger_fragment(
+        schedule_dict={"kind": "every", "unit": "Hours", "amount": 2},
+    )
+    testbase.assert_equal(
+        rtnval,
+        "New-ScheduledTaskTrigger -Once -At (Get-Date) "
+        "-RepetitionInterval (New-TimeSpan -Hours 2)",
+    )
+    testbase.assert_true("RepetitionDuration" not in rtnval)
+    testbase.assert_true("MaxValue" not in rtnval)
     return
 
 
@@ -1029,4 +1048,31 @@ def test_create_task_uses_render_register_script_text_for_command_capture():
         principal_user=None,
     )
     testbase.assert_equal(runner.calls[-1]["args"][-1], expected_script)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_action_fragment_quotes_argument_with_space():
+    """
+        MYT-494: ``-Argument`` is one command-line string; an argument
+        with a space is quoted so that the program started by the task
+        receives it as ONE argument.  The double quote is spelled
+        ``[char]34`` so the script itself carries none.
+    """
+    spec = WindowsTaskSpec(
+        name="t",
+        command=["C:\\tools\\backup.exe", "--target", "D:\\My Backups"],
+        schedule="daily 02:00",
+    )
+    rtnval = _render_action_fragment(spec=spec)
+    testbase.assert_equal(
+        rtnval,
+        "New-ScheduledTaskAction -Execute 'C:\\tools\\backup.exe' "
+        "-Argument ('--target ' + [char]34 + 'D:\\My Backups' "
+        "+ [char]34 + '')",
+    )
+    testbase.assert_true('"' not in rtnval)
     return

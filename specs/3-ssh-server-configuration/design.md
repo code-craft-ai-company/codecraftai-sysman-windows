@@ -13,7 +13,8 @@ Windows Server / Windows 10 / Windows 11 releases.
 All system interaction is delegated to a command runner implementing
 the `ICommandRunner` interface.  No direct filesystem access or
 `subprocess` calls are made inside the module — file I/O routes
-through the runner via PowerShell `Get-Content` and `Set-Content`,
+through the runner via PowerShell `Get-Content` and BOM-free
+`[System.IO.File]::WriteAllText`,
 and service interaction routes through PowerShell `Restart-Service`.
 
 The feature works identically whether commands execute locally (via
@@ -187,7 +188,8 @@ class ICommandRunner(Protocol):
 ```
 
 The manager consumes only `args`, `elevated`, and `stdin`.  Reads use
-PowerShell `Get-Content`; writes use PowerShell `Set-Content` reading
+PowerShell `Get-Content`; writes use `[System.IO.File]::WriteAllText`
+with `UTF8Encoding($false)` (no BOM; MYT-649) reading
 the rendered content from stdin (`[Console]::In.ReadToEnd()`).  No
 `IFileOperator` is consumed.
 
@@ -324,20 +326,22 @@ Matches `ssh-keygen -lf` output exactly.
 
 | Operation | Command (script) | stdin |
 |---|---|---|
-| Set keyword | `Set-Content -Path '<path>' ...` | rendered file |
-| Remove keyword | `Set-Content -Path '<path>' ...` | rendered file |
-| Add Match block | `Set-Content -Path '<path>' ...` | rendered file |
-| Remove Match block | `Set-Content -Path '<path>' ...` | rendered file |
-| Add authorized key | `Set-Content -Path '<path>' ...` | rendered file |
-| Remove authorized key | `Set-Content -Path '<path>' ...` | rendered file |
+| Set keyword | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
+| Remove keyword | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
+| Add Match block | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
+| Remove Match block | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
+| Add authorized key | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
+| Remove authorized key | `[IO.File]::WriteAllText('<path>', ...)` | rendered file |
 | Reload | `Restart-Service -Name 'sshd'` | — |
 | Test config | `sshd.exe -t` (no PowerShell wrapper) | — |
 
-The `Set-Content` script reads from stdin via `$content =
-[Console]::In.ReadToEnd();` and then invokes `Set-Content -Path
-'<path>' -Value $content -NoNewline -Encoding utf8`.  This pattern is
-shared with `WindowsConfigurationManager` so its semantics are well
-understood.
+The write script reads from stdin via `$content =
+[Console]::In.ReadToEnd();` and then invokes
+`[System.IO.File]::WriteAllText('<path>', $content, (New-Object
+System.Text.UTF8Encoding $false))`, which writes UTF-8 without a
+byte-order mark (MYT-649, D38; `Set-Content -Encoding utf8` writes
+a BOM on Windows PowerShell 5.1 and sshd reads it as part of the
+first line).
 
 ### Read Commands (no elevation)
 
@@ -427,7 +431,7 @@ matching fields.
 
 *For any* `sshd_config` already containing `<keyword> <value>`,
 `set_sshd_setting(keyword, value)` returns `SKIPPED` without invoking
-`Set-Content`.
+the write.
 
 **Validates: Requirement 2.2**
 
@@ -714,7 +718,8 @@ assert plan.status.name == "DRY_RUN"
 - All tests use a `_MockCommandRunner` keyed on argv tuple.
 - A `_read_argv(path)` helper reproduces the manager's PowerShell
   `Get-Content` argv exactly so the runner mock can key on it.
-- A `_write_argv(path)` helper does the same for `Set-Content`.
+- A `_write_argv(path)` helper does the same for the BOM-free
+  `[System.IO.File]::WriteAllText` write.
 - Authorized-key tests synthesise OpenSSH-shaped lines using a
   `_build_test_key()` helper that emits a deterministic ed25519
   body and the matching SHA-256 fingerprint.

@@ -83,11 +83,12 @@ declaratively.
 1. WHEN the coordinator calls `set_sshd_setting(keyword, value)` THE
    SYSTEM SHALL read the current file via `Get-Content`, parse,
    mutate the keyword in memory, re-render, and write the result via
-   `Set-Content -Path '<path>' -Value $content -NoNewline -Encoding
-   utf8` with the rendered content supplied through stdin
-   (`[Console]::In.ReadToEnd()`).
+   `[System.IO.File]::WriteAllText('<path>', $content, (New-Object
+   System.Text.UTF8Encoding $false))` (UTF-8 without a byte-order
+   mark; MYT-649, D38) with the rendered content supplied through
+   stdin (`[Console]::In.ReadToEnd()`).
 2. WHEN the rendered content equals the existing content THE SYSTEM
-   SHALL return `status=SKIPPED` without invoking `Set-Content`.
+   SHALL return `status=SKIPPED` without invoking the BOM-free write.
 3. WHEN the keyword exists with a different value THE SYSTEM SHALL
    replace it in the rendered content.
 4. WHEN the file does not exist THE SYSTEM SHALL create it with a
@@ -111,7 +112,7 @@ declaratively.
 2. WHEN the keyword is not present THE SYSTEM SHALL return
    `status=SKIPPED`.
 3. WHEN the keyword is present THE SYSTEM SHALL parse, drop every
-   top-level occurrence, re-render, and write via `Set-Content`.
+   top-level occurrence, re-render, and write it BOM-free.
 4. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`.
 5. WHEN the write fails THE SYSTEM SHALL return `status=FAILED`.
 
@@ -144,7 +145,7 @@ configuration.
 1. WHEN the coordinator calls `add_match_block(criteria, settings)`
    THE SYSTEM SHALL read the current file, parse, upsert the block
    identified by `criteria` (whitespace-collapsed comparison),
-   re-render, and write via `Set-Content`.
+   re-render, and write it BOM-free.
 2. WHEN a block with identical criteria AND identical settings already
    exists THE SYSTEM SHALL return `status=SKIPPED`.
 3. WHEN a block with the same criteria exists with different settings
@@ -169,7 +170,7 @@ configuration.
 2. WHEN the file does not exist THE SYSTEM SHALL return
    `status=SKIPPED`.
 3. WHEN a matching block exists THE SYSTEM SHALL parse, drop the
-   block, re-render, and write via `Set-Content`.
+   block, re-render, and write it BOM-free.
 4. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`.
 
 ---
@@ -273,7 +274,7 @@ administrators-shared file.
    with the same SHA-256 fingerprint THE SYSTEM SHALL return
    `status=SKIPPED`.
 5. WHEN the key is new THE SYSTEM SHALL append the line to the file
-   content and write it via `Set-Content`.
+   content and write it BOM-free.
 6. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`.
 7. WHEN the write fails THE SYSTEM SHALL return `status=FAILED`.
 
@@ -294,7 +295,7 @@ the administrators-shared file.
    `status=SKIPPED`.
 3. WHEN a matching entry exists THE SYSTEM SHALL drop every line
    whose computed fingerprint matches and write the new content via
-   `Set-Content`.
+   the BOM-free write.
 4. WHEN `is_admin=True` THE SYSTEM SHALL operate on the
    `admin_authorized_keys_path` instead of the per-user path.
 5. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`.

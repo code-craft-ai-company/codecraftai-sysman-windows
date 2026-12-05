@@ -443,7 +443,8 @@ def test_mask_service_invokes_set_service_disabled():
         mask_service emulates "mask" via
         ``Set-Service -StartupType Disabled`` because Windows has no
         native mask primitive.  When the service is currently
-        Automatic, the call dispatches a disable.
+        Automatic, the call records the current start type in the
+        registry (MYT-810, D38) and then disables it, in one script.
     """
     runner = _success_runner_for(
         name="spooler", status_int=4, start_type_int=2,
@@ -456,7 +457,17 @@ def test_mask_service_invokes_set_service_disabled():
     )
     testbase.assert_equal(result.status, WindowsServiceActionStatus.SUCCESS)
     expected = _build_powershell_argv(
-        script="Set-Service -Name 'spooler' -StartupType Disabled",
+        script=(
+            "$ErrorActionPreference = 'Stop'; "
+            "$ccaiSvc = Get-Service -Name 'spooler'; "
+            "$ccaiKey = 'HKLM:\\SOFTWARE\\CodeCraftAI\\SysMan\\MaskedServices'; "
+            "if (-not (Test-Path -LiteralPath $ccaiKey)) "
+            "{ New-Item -Path $ccaiKey -Force | Out-Null }; "
+            "New-ItemProperty -LiteralPath $ccaiKey -Name 'spooler' "
+            "-Value $ccaiSvc.StartType.ToString() -PropertyType String "
+            "-Force | Out-Null; "
+            "Set-Service -Name 'spooler' -StartupType Disabled"
+        ),
     )
     testbase.assert_equal(runner.calls[-1]["args"], expected)
     return
@@ -464,9 +475,11 @@ def test_mask_service_invokes_set_service_disabled():
 
 def test_unmask_service_invokes_set_service_automatic():
     """
-        unmask_service inverts the mask fallback: when the service is
-        currently Disabled (== masked in this fallback), the call
-        dispatches ``Set-Service -StartupType Automatic``.
+        unmask_service inverts the mask fallback (MYT-810, D38): when
+        the service is currently Disabled (== masked in this
+        fallback), the call restores the start type recorded at mask
+        time when it is Automatic or Manual, otherwise Manual (never a
+        blanket Automatic), and deletes the record.
     """
     runner = _success_runner_for(
         name="spooler", status_int=1, start_type_int=4,
@@ -479,9 +492,64 @@ def test_unmask_service_invokes_set_service_automatic():
     )
     testbase.assert_equal(result.status, WindowsServiceActionStatus.SUCCESS)
     expected = _build_powershell_argv(
-        script="Set-Service -Name 'spooler' -StartupType Automatic",
+        script=(
+            "$ErrorActionPreference = 'Stop'; "
+            "$ccaiKey = 'HKLM:\\SOFTWARE\\CodeCraftAI\\SysMan\\MaskedServices'; "
+            "$ccaiType = 'Manual'; "
+            "$ccaiRecord = Get-ItemProperty -LiteralPath $ccaiKey "
+            "-Name 'spooler' -ErrorAction SilentlyContinue; "
+            "if ($null -ne $ccaiRecord -and @('Automatic','Manual') "
+            "-contains $ccaiRecord.'spooler') "
+            "{ $ccaiType = $ccaiRecord.'spooler' }; "
+            "Set-Service -Name 'spooler' -StartupType $ccaiType; "
+            "if ($null -ne $ccaiRecord) { Remove-ItemProperty "
+            "-LiteralPath $ccaiKey -Name 'spooler' }"
+        ),
     )
     testbase.assert_equal(runner.calls[-1]["args"], expected)
+    testbase.assert_true(
+        "-StartupType Automatic" not in runner.calls[-1]["args"][-1],
+    )
+    return
+
+
+def test_mask_records_and_unmask_restores_start_type_by_name():
+    """
+        MYT-810 (D38): mask and unmask address the same registry value
+        (named after the service, quotes escaped), so the start type
+        mask recorded is the one unmask restores.
+    """
+    runner = _success_runner_for(
+        name="it's", status_int=4, start_type_int=3,
+    )
+    manager = WindowsServiceManager(
+        runner=runner, config=WindowsServiceManagerConfig(),
+    )
+    manager.mask_service(name="it's", scope=WindowsServiceScope.SYSTEM)
+    mask_script = runner.calls[-1]["args"][-1]
+    testbase.assert_true(
+        "New-ItemProperty -LiteralPath $ccaiKey -Name 'it''s' "
+        "-Value $ccaiSvc.StartType.ToString()" in mask_script,
+    )
+    testbase.assert_true(
+        mask_script.index("New-ItemProperty")
+        < mask_script.index("-StartupType Disabled"),
+    )
+    disabled_runner = _success_runner_for(
+        name="it's", status_int=1, start_type_int=4,
+    )
+    disabled_manager = WindowsServiceManager(
+        runner=disabled_runner, config=WindowsServiceManagerConfig(),
+    )
+    disabled_manager.unmask_service(
+        name="it's", scope=WindowsServiceScope.SYSTEM,
+    )
+    unmask_script = disabled_runner.calls[-1]["args"][-1]
+    testbase.assert_true(
+        "Get-ItemProperty -LiteralPath $ccaiKey -Name 'it''s'"
+        in unmask_script,
+    )
+    testbase.assert_true("$ccaiRecord.'it''s'" in unmask_script)
     return
 
 
@@ -909,4 +977,55 @@ def test_list_services_parses_single_object_payload():
     testbase.assert_equal(only.name, "OnlyService")
     testbase.assert_equal(only.status, "Running")
     testbase.assert_equal(only.start_type, "Automatic")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_service_name_with_quote_is_escaped():
+    """
+        MYT-013: a service name is escaped before it is placed between
+        single quotes; ``it's`` is sent as ``'it''s'``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    # The probe script the manager builds carries the ESCAPED name.
+    _seed_service_state(runner=runner, name="it''s", status_int=1)
+    manager = WindowsServiceManager(
+        runner=runner, config=WindowsServiceManagerConfig(),
+    )
+    result = manager.start_service(
+        name="it's", scope=WindowsServiceScope.SYSTEM,
+    )
+    testbase.assert_equal(result.status, WindowsServiceActionStatus.SUCCESS)
+    expected = _build_powershell_argv(
+        script="Start-Service -Name 'it''s'",
+    )
+    testbase.assert_equal(runner.calls[-1]["args"], expected)
+    for call in runner.calls:
+        testbase.assert_true("'it's'" not in call["args"][-1])
+    return
+
+
+def test_unmask_service_skipped_when_manual():
+    """
+        MYT-810: a Manual service (StartType 3) is not masked, so
+        unmask_service leaves it alone instead of switching it to
+        Automatic.
+    """
+    runner = _success_runner_for(
+        name="spooler", status_int=1, start_type_int=3,
+    )
+    manager = WindowsServiceManager(
+        runner=runner, config=WindowsServiceManagerConfig(),
+    )
+    result = manager.unmask_service(
+        name="spooler", scope=WindowsServiceScope.SYSTEM,
+    )
+    testbase.assert_equal(result.status, WindowsServiceActionStatus.SKIPPED)
+    for call in runner.calls:
+        testbase.assert_true("Set-Service" not in call["args"][-1])
     return

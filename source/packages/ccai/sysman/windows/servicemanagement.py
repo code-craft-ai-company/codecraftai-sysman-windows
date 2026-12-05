@@ -30,9 +30,16 @@
           ``ConvertTo-Json`` serializes the underlying .NET enum values as
           their numeric encoding.  See :func:`_decode_status_int` and
           :func:`_decode_start_type_int` for the mapping.
-        - ``mask_service`` / ``unmask_service`` are aliased to
-          ``disable`` / ``enable`` because the Windows Service Control
-          Manager has no separate masking concept.
+        - ``mask_service`` / ``unmask_service`` are emulated with the
+          start type because the Windows Service Control Manager has no
+          separate masking concept (MYT-810, D38): ``mask_service``
+          records the service's current start type as a string value
+          named after the service under
+          ``HKLM:\\SOFTWARE\\CodeCraftAI\\SysMan\\MaskedServices`` and
+          then sets ``Disabled``; ``unmask_service`` restores the
+          recorded start type when it is ``Automatic`` or ``Manual``
+          (otherwise, or with no record, ``Manual``) and deletes the
+          record.  ``enable_service`` still sets ``Automatic``.
         - ``reload_service`` always returns ``FAILED`` because Windows
           services have no native reload signal; ``Restart-Service`` is
           the closest equivalent if a reconfigure-with-restart is
@@ -54,6 +61,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -78,6 +86,27 @@ _START_TYPE_DISABLED = "Disabled"
 _START_TYPE_BOOT = "Boot"
 _START_TYPE_SYSTEM = "System"
 _START_TYPE_NOT_FOUND = "NotFound"
+
+# Registry key holding the start type each service had when
+# ``mask_service`` disabled it (MYT-810, D38).  One REG_SZ value per
+# service, named after the service.
+_MASKED_SERVICES_KEY = r"HKLM:\SOFTWARE\CodeCraftAI\SysMan\MaskedServices"
+
+# Start types ``unmask_service`` restores from the record; anything else
+# (or no record) restores ``Manual``.  ``Set-Service -StartupType``
+# accepts both on every PowerShell version.
+_UNMASK_RESTORABLE_START_TYPES = (_START_TYPE_AUTOMATIC, _START_TYPE_MANUAL)
+
+# ``mask_service`` is emulated as ``StartupType Disabled``, so a service
+# whose start type is any of these is NOT masked and ``unmask_service``
+# must leave it alone.
+_START_TYPES_NOT_MASKED = frozenset({
+    _START_TYPE_AUTOMATIC,
+    _START_TYPE_AUTOMATIC_DELAYED,
+    _START_TYPE_MANUAL,
+    _START_TYPE_BOOT,
+    _START_TYPE_SYSTEM,
+})
 
 # ``System.ServiceProcess.ServiceControllerStatus`` enum values, as emitted
 # by ``ConvertTo-Json`` on a ``Get-Service`` object.
@@ -382,13 +411,13 @@ class WindowsServiceManager(BaseFeatureManager):
             name=name,
             scope=scope,
             command=self._build_powershell_argv(
-                script="Start-Service -Name '{}'".format(name),
+                script="Start-Service -Name '{}'".format(ps_escape_single_quoted(value=name)),
             ),
         )
         if user_reject is not None:
             return user_reject
 
-        script = "Start-Service -Name '{}'".format(name)
+        script = "Start-Service -Name '{}'".format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         skip_result = self._maybe_skip_on_state(
@@ -427,13 +456,13 @@ class WindowsServiceManager(BaseFeatureManager):
             name=name,
             scope=scope,
             command=self._build_powershell_argv(
-                script="Stop-Service -Name '{}'".format(name),
+                script="Stop-Service -Name '{}'".format(ps_escape_single_quoted(value=name)),
             ),
         )
         if user_reject is not None:
             return user_reject
 
-        script = "Stop-Service -Name '{}'".format(name)
+        script = "Stop-Service -Name '{}'".format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         skip_result = self._maybe_skip_on_state(
@@ -467,7 +496,7 @@ class WindowsServiceManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsServiceActionResult`.
         """
-        script = "Restart-Service -Name '{}'".format(name)
+        script = "Restart-Service -Name '{}'".format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         user_reject = self._maybe_reject_user_scope(
@@ -558,7 +587,7 @@ class WindowsServiceManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsServiceActionResult`.
         """
-        script = "Set-Service -Name '{}' -StartupType Automatic".format(name)
+        script = "Set-Service -Name '{}' -StartupType Automatic".format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         user_reject = self._maybe_reject_user_scope(
@@ -602,7 +631,7 @@ class WindowsServiceManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsServiceActionResult`.
         """
-        script = "Set-Service -Name '{}' -StartupType Disabled".format(name)
+        script = "Set-Service -Name '{}' -StartupType Disabled".format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         user_reject = self._maybe_reject_user_scope(
@@ -640,18 +669,21 @@ class WindowsServiceManager(BaseFeatureManager):
             Mask a service.
 
             Windows has no separate masking concept: the closest analogue
-            is ``Set-Service -StartupType Disabled``.  This method aliases
-            ``mask_service`` to ``disable_service`` for cross-OS
-            consistency with the contract; mask state is therefore
-            equivalent to disable state on Windows.  Skipped when the
-            service is already disabled.
+            is ``Set-Service -StartupType Disabled``.  Before disabling,
+            the script records the service's current start type in the
+            registry (``New-ItemProperty`` under
+            :data:`_MASKED_SERVICES_KEY`, value name = service name) so
+            :meth:`unmask_service` can restore it (MYT-810, D38).  Mask
+            state is otherwise equivalent to disable state on Windows.
+            Skipped when the service is already disabled (nothing is
+            recorded then).
 
             :param name: The Windows service name.
             :param scope: The scope selector.
 
             :returns: The :class:`WindowsServiceActionResult`.
         """
-        script = "Set-Service -Name '{}' -StartupType Disabled".format(name)
+        script = _build_mask_script(name=name)
         command = self._build_powershell_argv(script=script)
 
         user_reject = self._maybe_reject_user_scope(
@@ -688,17 +720,22 @@ class WindowsServiceManager(BaseFeatureManager):
         """
             Unmask a service.
 
-            Inverse of :meth:`mask_service`.  Aliases to
-            ``Set-Service -StartupType Automatic`` because mask is
-            implemented as disable on Windows.  Skipped when the service
-            is already enabled (``Automatic``).
+            Inverse of :meth:`mask_service` (MYT-810, D38): sets the
+            start type recorded at mask time when it is ``Automatic``
+            or ``Manual``, otherwise (or with no record, e.g. a service
+            disabled by other means) ``Manual``, and then deletes the
+            record.  Skipped when the service is not masked, i.e.
+            whenever its start type is anything other than
+            ``Disabled``: a ``Manual`` (or ``Boot`` / ``System`` /
+            delayed-auto) service was never masked and must not be
+            changed.
 
             :param name: The Windows service name.
             :param scope: The scope selector.
 
             :returns: The :class:`WindowsServiceActionResult`.
         """
-        script = "Set-Service -Name '{}' -StartupType Automatic".format(name)
+        script = _build_unmask_script(name=name)
         command = self._build_powershell_argv(script=script)
 
         user_reject = self._maybe_reject_user_scope(
@@ -713,7 +750,7 @@ class WindowsServiceManager(BaseFeatureManager):
             name=name,
             scope=scope,
             command=command,
-            skip_when_state_in={_START_TYPE_AUTOMATIC},
+            skip_when_state_in=_START_TYPES_NOT_MASKED,
             skip_message="service is not masked",
         )
         if skip_result is not None:
@@ -824,7 +861,7 @@ class WindowsServiceManager(BaseFeatureManager):
             "| Select-Object Name, DisplayName, Status, StartType, "
             "MachineName "
             "| ConvertTo-Json -Compress -Depth 5"
-        ).format(name)
+        ).format(ps_escape_single_quoted(value=name))
         command = self._build_powershell_argv(script=script)
 
         run_result = self._runner.run(list(command), elevated=False)
@@ -1352,3 +1389,66 @@ class WindowsServiceManager(BaseFeatureManager):
             rtnval.append(info)
 
         return rtnval
+
+
+def _build_mask_script(*, name: str) -> str:
+    """
+        Build the ``mask_service`` script (MYT-810, D38): record the
+        current start type, then disable.
+
+        Uses ``Get-Service`` (``StartType``), ``New-Item`` /
+        ``New-ItemProperty -PropertyType String -Force`` on the
+        registry provider and ``Set-Service -StartupType Disabled``.
+
+        :param name: The service name.
+
+        :returns: The script text.
+    """
+    escaped = ps_escape_single_quoted(value=name)
+    rtnval = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$ccaiSvc = Get-Service -Name '{name}'; "
+        "$ccaiKey = '{key}'; "
+        "if (-not (Test-Path -LiteralPath $ccaiKey)) "
+        "{{ New-Item -Path $ccaiKey -Force | Out-Null }}; "
+        "New-ItemProperty -LiteralPath $ccaiKey -Name '{name}' "
+        "-Value $ccaiSvc.StartType.ToString() -PropertyType String "
+        "-Force | Out-Null; "
+        "Set-Service -Name '{name}' -StartupType Disabled"
+    ).format(name=escaped, key=_MASKED_SERVICES_KEY)
+    return rtnval
+
+
+def _build_unmask_script(*, name: str) -> str:
+    """
+        Build the ``unmask_service`` script (MYT-810, D38): restore the
+        start type recorded by :func:`_build_mask_script` when it is
+        one of :data:`_UNMASK_RESTORABLE_START_TYPES`, else ``Manual``,
+        then delete the record.
+
+        :param name: The service name.
+
+        :returns: The script text.
+    """
+    escaped = ps_escape_single_quoted(value=name)
+    restorable = ",".join(
+        "'{}'".format(start_type) for start_type in _UNMASK_RESTORABLE_START_TYPES
+    )
+    rtnval = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$ccaiKey = '{key}'; "
+        "$ccaiType = '{manual}'; "
+        "$ccaiRecord = Get-ItemProperty -LiteralPath $ccaiKey -Name '{name}' "
+        "-ErrorAction SilentlyContinue; "
+        "if ($null -ne $ccaiRecord -and @({restorable}) -contains "
+        "$ccaiRecord.'{name}') {{ $ccaiType = $ccaiRecord.'{name}' }}; "
+        "Set-Service -Name '{name}' -StartupType $ccaiType; "
+        "if ($null -ne $ccaiRecord) {{ Remove-ItemProperty -LiteralPath "
+        "$ccaiKey -Name '{name}' }}"
+    ).format(
+        key=_MASKED_SERVICES_KEY,
+        manual=_START_TYPE_MANUAL,
+        name=escaped,
+        restorable=restorable,
+    )
+    return rtnval

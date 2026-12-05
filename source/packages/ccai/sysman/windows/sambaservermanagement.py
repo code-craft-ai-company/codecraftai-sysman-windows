@@ -114,6 +114,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -608,15 +609,23 @@ class WindowsSambaServerManager(BaseFeatureManager):
         acl: WindowsSambaShareAcl,
     ) -> WindowsSambaActionResult:
         """
-            Update the share-level ACL via the
-            ``Grant-SmbShareAccess`` / ``Revoke-SmbShareAccess``
-            cmdlets.
+            Make the share-level ACL exactly the requested one via
+            the ``Grant-SmbShareAccess`` / ``Block-SmbShareAccess`` /
+            ``Revoke-SmbShareAccess`` / ``Unblock-SmbShareAccess``
+            cmdlets (MYT-249, D38).
 
             Each principal in ``acl.read_users`` /
             ``acl.write_users`` / ``acl.full_access_users`` is
             granted the corresponding access right; each principal
-            in ``acl.denied_users`` is revoked.  Existing entries
-            that already match are suppressed.
+            in ``acl.denied_users`` gets a Deny entry
+            (``Block-SmbShareAccess``).  Allow entries of principals
+            that are not granted by ``acl`` (for example the default
+            ``Everyone: Read``) are removed with
+            ``Revoke-SmbShareAccess`` and Deny entries of principals
+            not in ``acl.denied_users`` with
+            ``Unblock-SmbShareAccess``.  Grants run first, removals
+            last.  Existing entries that already match are
+            suppressed; account names are compared case-insensitively.
 
             Idempotent: returns ``SKIPPED`` when no share is
             registered under ``name`` or when the existing access
@@ -647,7 +656,7 @@ class WindowsSambaServerManager(BaseFeatureManager):
 
         existing_access = self._read_share_access_for_share(name=name)
         change_set = _compute_acl_change_set(
-            existing=existing_access, acl=acl,
+            existing=existing_access, acl=acl, share_name=name,
         )
         if len(change_set) == 0:
             placeholder_script = (
@@ -1121,7 +1130,7 @@ def _ps_quote(*, value: str) -> str:
     if value is None:
         rtnval = ""
         return rtnval
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -1154,15 +1163,16 @@ def _build_new_smb_share_script(
             "-Description '{}'".format(_ps_quote(value=spec.description)),
         )
 
+    # ``-ReadAccess`` may be given only once per ``New-SmbShare`` call
+    # (PowerShell rejects a parameter that is specified twice), so the
+    # read-only principals and ``spec.read_list`` are merged into ONE
+    # list.
+    read_principals: list = []
     if spec.read_only:
         if spec.valid_users is not None and len(spec.valid_users) > 0:
-            parts.append(
-                "-ReadAccess {}".format(
-                    _format_principal_csv(values=spec.valid_users),
-                ),
-            )
+            read_principals.extend(spec.valid_users)
         else:
-            parts.append("-ReadAccess 'Everyone'")
+            read_principals.append("Everyone")
     else:
         if spec.valid_users is not None and len(spec.valid_users) > 0:
             parts.append(
@@ -1174,9 +1184,13 @@ def _build_new_smb_share_script(
             parts.append("-FullAccess 'Everyone'")
 
     if spec.read_list is not None and len(spec.read_list) > 0:
+        for principal in spec.read_list:
+            if principal not in read_principals:
+                read_principals.append(principal)
+    if len(read_principals) > 0:
         parts.append(
             "-ReadAccess {}".format(
-                _format_principal_csv(values=spec.read_list),
+                _format_principal_csv(values=read_principals),
             ),
         )
     if spec.write_list is not None and len(spec.write_list) > 0:
@@ -1257,6 +1271,52 @@ def _build_revoke_smb_share_access_script(
     account_token = _ps_quote(value=account)
     rtnval = (
         "Revoke-SmbShareAccess -Name '{name}' "
+        "-AccountName '{account}' -Force"
+    ).format(name=name_token, account=account_token)
+    return rtnval
+
+
+def _build_block_smb_share_access_script(
+    *,
+    share_name: str,
+    account: str,
+) -> str:
+    """
+        Render the ``Block-SmbShareAccess`` scriptblock (adds a Deny
+        ACE for the trustee).
+
+        :param share_name: The share name.
+        :param account: The principal account name.
+
+        :returns: The scriptblock string.
+    """
+    name_token = _ps_quote(value=share_name)
+    account_token = _ps_quote(value=account)
+    rtnval = (
+        "Block-SmbShareAccess -Name '{name}' "
+        "-AccountName '{account}' -Force"
+    ).format(name=name_token, account=account_token)
+    return rtnval
+
+
+def _build_unblock_smb_share_access_script(
+    *,
+    share_name: str,
+    account: str,
+) -> str:
+    """
+        Render the ``Unblock-SmbShareAccess`` scriptblock (removes the
+        trustee's Deny ACEs).
+
+        :param share_name: The share name.
+        :param account: The principal account name.
+
+        :returns: The scriptblock string.
+    """
+    name_token = _ps_quote(value=share_name)
+    account_token = _ps_quote(value=account)
+    rtnval = (
+        "Unblock-SmbShareAccess -Name '{name}' "
         "-AccountName '{account}' -Force"
     ).format(name=name_token, account=account_token)
     return rtnval
@@ -1547,17 +1607,23 @@ def _compute_acl_change_set(
     *,
     existing: list,
     acl: WindowsSambaShareAcl,
+    share_name: Optional[str] = None,
 ) -> list:
     """
-        Compute the ``Grant-SmbShareAccess`` /
-        ``Revoke-SmbShareAccess`` scriptblocks needed to bring
-        ``existing`` into line with ``acl``.
+        Compute the scriptblocks needed to make ``existing`` exactly
+        ``acl`` (MYT-249, D38): ``Grant-SmbShareAccess`` per desired
+        grant, ``Block-SmbShareAccess`` per denied principal, then
+        ``Revoke-SmbShareAccess`` for every principal holding an
+        Allow entry that ``acl`` does not grant and
+        ``Unblock-SmbShareAccess`` for every principal holding a Deny
+        entry that ``acl`` does not deny.
 
         Existing access entries that already match the requested
         ACL are suppressed.  Existing entries that conflict (e.g.,
         a principal currently granted ``Change`` who should be
         ``Read``) are replaced with a fresh grant; the cmdlet
-        treats the second grant as an update.
+        treats the second grant as an update.  Account names are
+        compared case-insensitively.
 
         :param existing: The decoded
                          ``Get-SmbShareAccess`` records.
@@ -1567,6 +1633,9 @@ def _compute_acl_change_set(
     """
     existing_allow_map: dict = {}
     existing_deny_set: set = set()
+    # Case-folded name -> account name as reported, in report order.
+    existing_allow_accounts: dict = {}
+    existing_deny_accounts: dict = {}
     for record in existing:
         account = record.get("AccountName")
         if not isinstance(account, str):
@@ -1587,16 +1656,22 @@ def _compute_acl_change_set(
             right_text = ""
         access_type = record.get("AccessControlType")
         if access_type == "Deny" or access_type == 1:
-            existing_deny_set.add(account)
+            existing_deny_set.add(account.casefold())
+            existing_deny_accounts.setdefault(account.casefold(), account)
             continue
-        existing_allow_map[account] = right_text
+        existing_allow_map[account.casefold()] = right_text
+        existing_allow_accounts.setdefault(account.casefold(), account)
 
-    share_name = ""
-    for record in existing:
-        share_value = record.get("Name")
-        if isinstance(share_value, str):
-            share_name = share_value
-            break
+    # The share name comes from the caller.  Only when it was not
+    # supplied is it recovered from the existing access records (which
+    # are empty for a share that has no explicit entries).
+    if share_name is None or len(share_name) == 0:
+        share_name = ""
+        for record in existing:
+            share_value = record.get("Name")
+            if isinstance(share_value, str):
+                share_name = share_value
+                break
 
     rtnval: list = []
 
@@ -1605,9 +1680,11 @@ def _compute_acl_change_set(
         ("Change", acl.write_users),
         ("Read", acl.read_users),
     )
+    granted_keys: set = set()
     for right_text, principals in desired_grants:
         for principal in principals:
-            if existing_allow_map.get(principal) == right_text:
+            granted_keys.add(principal.casefold())
+            if existing_allow_map.get(principal.casefold()) == right_text:
                 continue
             rtnval.append(
                 _build_grant_smb_share_access_script(
@@ -1617,13 +1694,35 @@ def _compute_acl_change_set(
                 ),
             )
 
+    denied_keys: set = set()
     for principal in acl.denied_users:
-        if principal in existing_deny_set:
+        denied_keys.add(principal.casefold())
+        if principal.casefold() in existing_deny_set:
+            continue
+        rtnval.append(
+            _build_block_smb_share_access_script(
+                share_name=share_name,
+                account=principal,
+            ),
+        )
+
+    for key, account in existing_allow_accounts.items():
+        if key in granted_keys:
             continue
         rtnval.append(
             _build_revoke_smb_share_access_script(
                 share_name=share_name,
-                account=principal,
+                account=account,
+            ),
+        )
+
+    for key, account in existing_deny_accounts.items():
+        if key in denied_keys:
+            continue
+        rtnval.append(
+            _build_unblock_smb_share_access_script(
+                share_name=share_name,
+                account=account,
             ),
         )
 

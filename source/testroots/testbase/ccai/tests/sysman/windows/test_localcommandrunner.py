@@ -487,3 +487,79 @@ def test_elevation_block_count_increments_on_block():
     testbase.assert_equal(metrics.elevation_block_count, 2)
     testbase.assert_equal(metrics.failure_count, 2)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+
+def test_run_undecodable_output_does_not_raise():
+    """
+        MYT-647: a byte that is not valid in the output encoding (0x81
+        is undefined in cp1252) must not raise UnicodeDecodeError out
+        of ``run``.  By default it is kept as a lone surrogate
+        (``surrogateescape``); CRLF is still normalised to LF.
+    """
+    runner = WindowsLocalCommandRunner(
+        WindowsLocalRunnerConfig(output_encoding="cp1252"),
+    )
+    completed = subprocess.CompletedProcess(
+        args=["tool"],
+        returncode=0,
+        stdout=b"na\x81me\r\nsecond\r\n",
+        stderr=b"",
+    )
+    with mock.patch("subprocess.run", return_value=completed) as run_mock:
+        result = runner.run(["tool"])
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout, "na\udc81me\nsecond\n")
+    testbase.assert_equal(result.stderr, "")
+    testbase.assert_true("text" not in run_mock.call_args.kwargs)
+
+    replacing = WindowsLocalCommandRunner(
+        WindowsLocalRunnerConfig(
+            output_encoding="cp1252", decode_errors="replace",
+        ),
+    )
+    with mock.patch("subprocess.run", return_value=completed):
+        replaced = replacing.run(["tool"])
+    testbase.assert_equal(replaced.stdout, "na\ufffdme\nsecond\n")
+    return
+
+
+def test_run_output_encoding_is_configurable():
+    """
+        MYT-647: the output is decoded with ``config.output_encoding``
+        (console tools usually write the OEM code page: 0x81 is
+        u-umlaut in cp850).
+    """
+    runner = WindowsLocalCommandRunner(
+        WindowsLocalRunnerConfig(output_encoding="cp850"),
+    )
+    completed = subprocess.CompletedProcess(
+        args=["tool"], returncode=0, stdout=b"M\x81ller\n", stderr=b"",
+    )
+    with mock.patch("subprocess.run", return_value=completed):
+        result = runner.run(["tool"])
+    testbase.assert_equal(result.stdout, "M\u00fcller\n")
+    return
+
+
+def test_run_stdin_is_encoded_to_bytes():
+    """
+        MYT-647: the stdin payload is encoded with the same encoding
+        and handed to the child as bytes.
+    """
+    runner = WindowsLocalCommandRunner(
+        WindowsLocalRunnerConfig(output_encoding="cp850"),
+    )
+    completed = subprocess.CompletedProcess(
+        args=["tool"], returncode=0, stdout=b"", stderr=b"",
+    )
+    with mock.patch("subprocess.run", return_value=completed) as run_mock:
+        runner.run(["tool"], stdin="p\u00e4ss")
+    testbase.assert_equal(
+        run_mock.call_args.kwargs["input"], "p\u00e4ss".encode("cp850"),
+    )
+    return

@@ -25,8 +25,11 @@ This pilot exposes:
 
 - The `LOGON` subsystem, which maps to a snapshot of the local
   security policy obtained via
-  `secedit /export /cfg <temp.cfg>` followed by
-  `cat <temp.cfg>`. The INF body is parsed into structured
+  `secedit /export /cfg <temp.cfg>` followed by reading
+  `<temp.cfg>`, both in one PowerShell session whose files live in a
+  per-run directory under `%SystemRoot%\Temp` restricted to
+  Administrators, SYSTEM and the running account and deleted
+  afterwards (MYT-285, D38). The INF body is parsed into structured
   policy entries.
 - The LSA authentication-package list, which the manager exposes
   via `list_auth_methods` / `enable_method` /
@@ -58,8 +61,11 @@ can compare it against a declared baseline.
 
 1. WHEN `get_auth_config(LOGON)` is called THE SYSTEM SHALL invoke
    `secedit /export /cfg <temp.cfg> /quiet` via the command runner
-   with the configured temp path, then read the file via
-   `Get-Content` (PowerShell), and parse the INF body.
+   and read the file via `Get-Content` in the same PowerShell
+   session, with `<temp.cfg>` inside a per-run private directory that
+   is deleted afterwards (MYT-285, D38; `temp_cfg_path` /
+   `temp_sdb_path` are deprecated and ignored), and parse the INF
+   body.
 2. THE SYSTEM SHALL return a `WindowsAuthConfig` with `subsystem`
    set to `"LOGON"` and `entries` populated with one
    `WindowsAuthEntry` per `<key> = <value>` line in the
@@ -92,7 +98,10 @@ source-of-truth.
    syntax and write it to a temp `.cfg` file via `Set-Content`.
 2. THE SYSTEM SHALL invoke
    `secedit /configure /db <temp.sdb> /cfg <temp.cfg> /quiet` via
-   the command runner with `elevated=True`.
+   the command runner with `elevated=True`, writing the `.cfg` and
+   running `secedit` in ONE PowerShell session whose files live in a
+   per-run directory restricted to Administrators, SYSTEM and the
+   running account and deleted afterwards (MYT-285, D38).
 3. THE SYSTEM SHALL probe the current state via the same
    `secedit /export` flow used by `get_auth_config` and return
    `status=SKIPPED` when every key in the supplied

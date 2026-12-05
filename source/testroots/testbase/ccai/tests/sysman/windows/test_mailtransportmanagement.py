@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.mailtransportmanagement import (
     WindowsMailTransportManager,
     WindowsMtaActionStatus,
@@ -757,4 +759,34 @@ def test_send_mailmessage_script_escapes_single_quotes():
     )
     testbase.assert_equal("o''brien@example.com" in script, True)
     testbase.assert_equal("o''probe" in script, True)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsMailTransportManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsMtaManagerConfig))
+    testbase.assert_equal(manager._config, WindowsMtaManagerConfig())
+
+    widened = WindowsMailTransportManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsMtaManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsMtaManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsMtaManagerConfig(elevated=True)
+    kept = WindowsMailTransportManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
     return

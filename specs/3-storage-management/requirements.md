@@ -210,7 +210,9 @@ can be carved out of it with a chosen resiliency level.
    `disks` THE SYSTEM SHALL dispatch `New-StoragePool -FriendlyName
    <name> -StorageSubSystemFriendlyName 'Windows Storage*'
    -PhysicalDisks (Get-PhysicalDisk -CanPool $True | Where-Object
-   Number -in @(<numbers>))` through the command runner with
+   DeviceId -in @('<number>', ...))` (MYT-650, D38: physical disks
+   carry the disk number in the `DeviceId` string) through the
+   command runner with
    `elevated=True` when configured.
 2. WHEN a Storage Pool with the same friendly name already exists THE
    SYSTEM SHALL skip execution and return
@@ -261,8 +263,8 @@ grows.
 
 1. WHEN the coordinator calls `add_to_pool(pool_name, disk_id)` THE
    SYSTEM SHALL dispatch `Add-PhysicalDisk -StoragePoolFriendlyName
-   <pool> -PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq
-   <n>)` through the command runner with `elevated=True` when
+   <pool> -PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq
+   '<n>')` through the command runner with `elevated=True` when
    configured.
 2. WHEN ``disk_id`` is already a member of ``pool_name`` THE SYSTEM
    SHALL skip execution and return
@@ -286,7 +288,7 @@ decommissioned.
 1. WHEN the coordinator calls `remove_from_pool(pool_name, disk_id)`
    THE SYSTEM SHALL dispatch `Remove-PhysicalDisk
    -StoragePoolFriendlyName <pool> -PhysicalDisks (Get-PhysicalDisk |
-   Where-Object Number -eq <n>) -Confirm:$false` through the command
+   Where-Object DeviceId -eq '<n>') -Confirm:$false` through the command
    runner with `elevated=True` when configured.
 2. WHEN ``disk_id`` is not a member of ``pool_name`` THE SYSTEM SHALL
    skip execution and return

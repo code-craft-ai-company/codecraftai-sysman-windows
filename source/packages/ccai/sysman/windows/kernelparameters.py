@@ -67,6 +67,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -362,7 +363,7 @@ def _format_value_for_powershell(*, value: str, registry_type: str) -> str:
         rtnval = value
         return rtnval
 
-    escaped = value.replace("'", "''")
+    escaped = ps_escape_single_quoted(value=value)
     rtnval = "'{}'".format(escaped)
     return rtnval
 
@@ -460,7 +461,11 @@ class WindowsKernelParameterManager(BaseFeatureManager):
             "$ErrorActionPreference = 'Stop'; "
             "(Get-ItemProperty -Path '{}' -Name '{}' -ErrorAction Stop)"
             ".'{}'"
-        ).format(entry.registry_path, entry.value_name, entry.value_name)
+        ).format(
+            ps_escape_single_quoted(value=entry.registry_path),
+            ps_escape_single_quoted(value=entry.value_name),
+            ps_escape_single_quoted(value=entry.value_name),
+        )
         command = self._build_powershell_argv(script=script)
 
         run_result = self._runner.run(list(command), elevated=False)
@@ -583,8 +588,8 @@ class WindowsKernelParameterManager(BaseFeatureManager):
             "Set-ItemProperty -Path '{path}' -Name '{key}' "
             "-Value {value_literal} -Type {reg_type}"
         ).format(
-            path=entry.registry_path,
-            key=entry.value_name,
+            path=ps_escape_single_quoted(value=entry.registry_path),
+            key=ps_escape_single_quoted(value=entry.value_name),
             value_literal=ps_literal,
             reg_type=entry.registry_type,
         )
@@ -755,7 +760,10 @@ class WindowsKernelParameterManager(BaseFeatureManager):
         remove_script = (
             "$ErrorActionPreference = 'Stop'; "
             "Remove-ItemProperty -Path '{}' -Name '{}'"
-        ).format(entry.registry_path, entry.value_name)
+        ).format(
+            ps_escape_single_quoted(value=entry.registry_path),
+            ps_escape_single_quoted(value=entry.value_name),
+        )
         remove_command = self._build_powershell_argv(script=remove_script)
 
         if self._config.dry_run:

@@ -23,11 +23,11 @@ domain membership and inspect directory state* reliably,
 idempotently, and with full auditability.  Every system command is
 executed exclusively through the `codecraftai-interfaces` command-runner
 abstraction, enabling dry-run simulation, auditing, and test mocking
-without requiring a live system.  Administrator passwords land
-inside the PowerShell scriptblock as a SecureString but are
-sanitised to the literal `<redacted>` token in the argv recorded on
-the `WindowsIdentityActionResult` so the password never leaks into
-audit captures.
+without requiring a live system.  Administrator passwords are
+delivered on the runner's stdin and read inside the scriptblock with
+`ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine())`
+(MYT-250, D38), so they are never on the command line nor in the argv
+recorded on the `WindowsIdentityActionResult`.
 
 This feature does NOT manage local user accounts (see
 `3-user-group-management`), does NOT configure Group Policy / MDM
@@ -51,17 +51,18 @@ directory.
    `realm`, `admin_user`, and `admin_password` THE SYSTEM SHALL
    build a PowerShell scriptblock that constructs a
    `PSCredential` from the admin user and a SecureString-wrapped
-   password, then invokes `Add-Computer -DomainName <realm>
+   password read from stdin (`[Console]::In.ReadLine()`; the runner
+   receives `stdin=admin_password`, MYT-250, D38), then invokes `Add-Computer -DomainName <realm>
    -Credential $cred -Force -Restart:$false` (extended with
    `-NewName <spec.computer_name>`, `-OUPath <spec.ou_path>`, and
    `-Server <spec.domain_controller>` when those fields are set)
    and dispatch the canonical PowerShell argv (`powershell.exe
    -NoProfile -NonInteractive -Command <script>`) through the
    runner with `elevated=True` when configured.
-2. THE SYSTEM SHALL replace every embedded
-   `ConvertTo-SecureString -AsPlainText -Force '<pw>'` in the
-   recorded argv with `ConvertTo-SecureString -AsPlainText -Force
-   '<redacted>'` so the password never leaks into audit captures.
+2. THE SYSTEM SHALL NOT place the password in the scriptblock; any
+   embedded `ConvertTo-SecureString -AsPlainText -Force '<pw>'` would
+   still be recorded as `'<redacted>'` (defence in depth) so the
+   password never leaks into audit captures.
 3. WHEN `Win32_ComputerSystem` already shows the host joined to
    `spec.realm` THE SYSTEM SHALL skip execution and return a
    `WindowsIdentityActionResult` with `status=SKIPPED`.

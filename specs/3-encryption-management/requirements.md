@@ -23,11 +23,12 @@ be archived to off-host storage — it provides the capability to
 *manipulate BitLocker state* reliably, idempotently, and with full
 auditability.  All cmdlet invocations are executed exclusively
 through the `codecraftai-interfaces` command-runner abstraction;
-plaintext password bytes are wrapped via
-`ConvertTo-SecureString -AsPlainText -Force` inside the same
-PowerShell scriptblock and the recorded argv passes through a
-regex-based sanitisation step that replaces every literal password
-with `<redacted>` before the argv is captured on the result.
+plaintext passwords are never placed on the argv (MYT-250, D38): the
+scriptblock reads the password from its stdin
+(`$pw = ConvertTo-SecureString -AsPlainText -Force
+([Console]::In.ReadLine())`) and the runner delivers it there.  The
+recorded argv still passes through the regex-based sanitisation step
+(defence in depth) before it is captured on the result.
 
 Windows Server BitLocker installation, AD-based recovery-key
 escrow (`Backup-BitLockerKeyProtector` to AD), and Microsoft Key
@@ -163,8 +164,9 @@ credentials can be replaced.
 
 1. WHEN the coordinator calls `rotate_key(volume, new_passphrase)`
    THE SYSTEM SHALL dispatch a PowerShell scriptblock that:
-   1. Wraps the new password via
-      `ConvertTo-SecureString -AsPlainText -Force '<pw>'`.
+   1. Reads the new password from stdin via
+      `ConvertTo-SecureString -AsPlainText -Force
+      ([Console]::In.ReadLine())` (MYT-250, D38: never on argv).
    2. Captures the existing password protector's
       `KeyProtectorId` via `Get-BitLockerVolume`.
    3. Calls `Add-BitLockerKeyProtector -MountPoint '<vol>'
@@ -223,9 +225,10 @@ filesystem becomes available.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `unlock_volume(volume, passphrase)`
-   THE SYSTEM SHALL dispatch a PowerShell scriptblock that wraps
-   the password via
-   `ConvertTo-SecureString -AsPlainText -Force '<pw>'` and calls
+   THE SYSTEM SHALL dispatch a PowerShell scriptblock that reads
+   the password from stdin via
+   `ConvertTo-SecureString -AsPlainText -Force
+   ([Console]::In.ReadLine())` (MYT-250, D38) and calls
    `Unlock-BitLocker -MountPoint '<letter>:' -Password $pw`
    through the command runner with `elevated=True` when
    configured.
@@ -273,8 +276,9 @@ secrets do not leak through ordinary observability.
 #### Acceptance Criteria
 
 1. THE SYSTEM SHALL build every PowerShell scriptblock such that
-   plaintext passwords appear ONLY inside
-   `ConvertTo-SecureString -AsPlainText -Force '<pw>'` literals.
+   plaintext passwords never appear in it: the password is passed
+   on the runner's stdin and read with `[Console]::In.ReadLine()`
+   (MYT-250, D38).
 2. THE SYSTEM SHALL apply :func:`_sanitise_script_passwords` to
    every scriptblock before recording the argv on a result; the
    regex replaces every embedded password with the literal
