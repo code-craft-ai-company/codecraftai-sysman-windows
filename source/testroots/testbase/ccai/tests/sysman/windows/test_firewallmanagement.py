@@ -133,9 +133,12 @@ def test_validate_protocol_rejects_unknown():
 
 def test_service_display_name_format():
     """
-        Service display names follow the ``codecraftai-svc-<name>``
-        prefix.
+        Service display names follow the
+        ``codecraftai-svc-<name>-<zone>`` form (MYT-492, D38); without
+        a zone the legacy name of earlier versions is produced.
     """
+    rtnval = _service_display_name(service="ssh", zone="Public")
+    testbase.assert_equal(rtnval, "codecraftai-svc-ssh-Public")
     rtnval = _service_display_name(service="ssh")
     testbase.assert_equal(rtnval, "codecraftai-svc-ssh")
     return
@@ -144,8 +147,11 @@ def test_service_display_name_format():
 def test_port_display_name_format():
     """
         Port display names follow the
-        ``codecraftai-port-<port>-<protocol>`` prefix.
+        ``codecraftai-port-<port>-<protocol>-<zone>`` form (MYT-492,
+        D38); without a zone the legacy name is produced.
     """
+    rtnval = _port_display_name(port=8080, protocol="tcp", zone="Private")
+    testbase.assert_equal(rtnval, "codecraftai-port-8080-tcp-Private")
     rtnval = _port_display_name(port=8080, protocol="tcp")
     testbase.assert_equal(rtnval, "codecraftai-port-8080-tcp")
     return
@@ -283,7 +289,8 @@ def test_add_service_runs_new_netfirewallrule():
     write_call = runner.calls[-1]
     script = write_call["args"][-1]
     testbase.assert_equal(
-        "New-NetFirewallRule -DisplayName 'codecraftai-svc-ssh'" in script,
+        "New-NetFirewallRule -DisplayName 'codecraftai-svc-ssh-Public'"
+        in script,
         True,
     )
     testbase.assert_equal("-LocalPort 22" in script, True)
@@ -396,10 +403,14 @@ def test_remove_service_skipped_when_absent():
 
 def test_remove_service_dispatches_when_present():
     """
-        ``remove_service`` dispatches ``Remove-NetFirewallRule`` when
-        the probe reports a matching rule.
+        ``remove_service`` dispatches ``Remove-NetFirewallRule`` for
+        the zone-named rule and for a legacy-named rule whose Profile
+        contains the zone (MYT-492, D38).
     """
-    payload = json.dumps([{"DisplayName": "codecraftai-svc-ssh"}])
+    payload = json.dumps([
+        {"DisplayName": "codecraftai-svc-ssh-Public", "Profile": "Public"},
+        {"DisplayName": "codecraftai-svc-ssh", "Profile": "Public"},
+    ])
 
     def patched_run(args, **kwargs):
         runner.calls.append({"args": list(args), "elevated": kwargs.get("elevated", False)})
@@ -420,10 +431,54 @@ def test_remove_service_dispatches_when_present():
     )
     write_call = runner.calls[-1]
     testbase.assert_equal(
-        "Remove-NetFirewallRule -DisplayName 'codecraftai-svc-ssh'"
-        in write_call["args"][-1],
-        True,
+        write_call["args"][-1],
+        "Remove-NetFirewallRule -DisplayName "
+        "'codecraftai-svc-ssh-Public', 'codecraftai-svc-ssh'",
     )
+    return
+
+
+def test_zone_named_rules_are_independent_per_zone():
+    """
+        MYT-492 (D38): a rule for one zone does not make add SKIP in
+        another zone, and remove in one zone never removes another
+        zone's rule.  A legacy-named rule (earlier versions) still
+        counts for the zone its Profile covers.
+    """
+    public_rule = json.dumps(
+        [{"DisplayName": "codecraftai-port-8080-tcp", "Profile": "Public"}],
+    )
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout=public_rule, stderr=""),
+    )
+    manager = WindowsFirewallManager(
+        runner=runner, config=WindowsFirewallManagerConfig(),
+    )
+    added = manager.add_port(port=8080, protocol="tcp", zone="Private")
+    testbase.assert_equal(added.status, WindowsFirewallActionStatus.SUCCESS)
+    testbase.assert_true(
+        "-DisplayName 'codecraftai-port-8080-tcp-Private'"
+        in runner.calls[-1]["args"][-1],
+    )
+    probe = runner.calls[0]["args"][-1]
+    testbase.assert_true(
+        "Get-NetFirewallRule -DisplayName 'codecraftai-port-8080-tcp-Private', "
+        "'codecraftai-port-8080-tcp'" in probe,
+    )
+
+    same_zone = manager.add_port(port=8080, protocol="tcp", zone="Public")
+    testbase.assert_equal(
+        same_zone.status, WindowsFirewallActionStatus.SKIPPED,
+    )
+
+    removed = manager.remove_port(port=8080, protocol="tcp", zone="Private")
+    testbase.assert_equal(
+        removed.status, WindowsFirewallActionStatus.SKIPPED,
+    )
+    remove_calls = [
+        c for c in runner.calls if "Remove-NetFirewallRule" in c["args"][-1]
+    ]
+    testbase.assert_equal(remove_calls, [])
     return
 
 
@@ -453,7 +508,7 @@ def test_add_port_runs_new_netfirewallrule_with_localport():
     )
     script = runner.calls[-1]["args"][-1]
     testbase.assert_equal(
-        "codecraftai-port-8080-tcp" in script, True,
+        "'codecraftai-port-8080-tcp-Private'" in script, True,
     )
     testbase.assert_equal("-LocalPort 8080" in script, True)
     testbase.assert_equal("-Profile Private" in script, True)
@@ -632,6 +687,9 @@ def test_query_zone_classifies_by_displayname_prefix():
     payload = json.dumps([
         {"DisplayName": "codecraftai-svc-ssh", "Profile": "Public"},
         {"DisplayName": "codecraftai-port-8080-tcp", "Profile": "Public"},
+        # MYT-492: zone-named rules report the same tokens.
+        {"DisplayName": "codecraftai-svc-ssh-Public", "Profile": "Public"},
+        {"DisplayName": "codecraftai-port-53-udp-Public", "Profile": "Public"},
         {"DisplayName": "block-bad", "Profile": "Public"},
         {"DisplayName": "ignored-private", "Profile": "Private"},
     ])
@@ -644,7 +702,7 @@ def test_query_zone_classifies_by_displayname_prefix():
     )
     info = manager.query_zone(zone="Public")
     testbase.assert_equal(info.services, ["ssh"])
-    testbase.assert_equal(info.ports, ["8080-tcp"])
+    testbase.assert_equal(info.ports, ["8080-tcp", "53-udp"])
     testbase.assert_equal(info.rich_rules, ["block-bad"])
     testbase.assert_equal(info.interfaces, [])
     testbase.assert_equal(info.sources, [])

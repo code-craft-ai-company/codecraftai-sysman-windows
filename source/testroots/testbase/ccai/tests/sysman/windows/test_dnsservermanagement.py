@@ -15,6 +15,7 @@ from ccai import testbase
 from ccai.interfaces.icommandrunner import RunResult
 
 from ccai.sysman.windows.dnsservermanagement import (
+    _extract_record_data_text,
     WindowsDnsActionStatus,
     WindowsDnsManagerConfig,
     WindowsDnsQueryError,
@@ -26,6 +27,7 @@ from ccai.sysman.windows.dnsservermanagement import (
     WindowsDnsZoneStatus,
     _build_add_record_command,
     _build_add_zone_script,
+    _build_remove_record_command,
     _parse_records_json,
     _parse_zones_json,
     _parse_zone_status_json,
@@ -460,7 +462,8 @@ def test_remove_record_invokes_powershell():
     """
         remove_record dispatches
         ``Remove-DnsServerResourceRecord -ZoneName ... -Name
-        ... -RRType ... -Force``.
+        ... -RRType ... -RecordData ... -Force`` (MYT-646, D38: only
+        the record with that data is removed).
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -498,6 +501,51 @@ def test_remove_record_invokes_powershell():
     testbase.assert_equal("-Name 'www'" in script, True)
     testbase.assert_equal("-RRType 'A'" in script, True)
     testbase.assert_equal("-Force" in script, True)
+    testbase.assert_equal(
+        script,
+        "Remove-DnsServerResourceRecord -ZoneName 'example.com' "
+        "-Name 'www' -RRType 'A' -RecordData '203.0.113.5' -Force",
+    )
+    return
+
+
+def test_remove_record_data_for_srv_and_mx_and_srv_weight_port():
+    """
+        MYT-646 (D38): SRV removal passes priority, weight, port and
+        target as ``-RecordData`` (Microsoft's Example 4 form), MX
+        passes preference and exchange, and an SRV add carries the
+        spec's weight / port instead of a fixed 0 / 0.
+    """
+    srv = WindowsDnsRecordSpec(
+        name="_sip._tcp", record_type="SRV", value="sip.example.com",
+        priority=5, weight=10, port=5060,
+    )
+    testbase.assert_equal(
+        _build_remove_record_command(zone="example.com", record=srv),
+        "Remove-DnsServerResourceRecord -ZoneName 'example.com' "
+        "-Name '_sip._tcp' -RRType 'SRV' "
+        "-RecordData '5','10','5060','sip.example.com.' -Force",
+    )
+    add_script = _build_add_record_command(zone="example.com", record=srv)
+    testbase.assert_true("-Priority 5 -Weight 10 -Port 5060" in add_script)
+
+    mx = WindowsDnsRecordSpec(
+        name="@", record_type="MX", value="mail.example.com.", priority=20,
+    )
+    testbase.assert_equal(
+        _build_remove_record_command(zone="example.com", record=mx),
+        "Remove-DnsServerResourceRecord -ZoneName 'example.com' "
+        "-Name '@' -RRType 'MX' "
+        "-RecordData '20','mail.example.com.' -Force",
+    )
+
+    default_srv = WindowsDnsRecordSpec(
+        name="_x._udp", record_type="SRV", value="x.example.com",
+    )
+    testbase.assert_true(
+        "-Weight 0 -Port 0"
+        in _build_add_record_command(zone="example.com", record=default_srv),
+    )
     return
 
 
@@ -790,4 +838,69 @@ def test_parse_zone_status_json_unloaded_when_empty():
     """
     parsed = _parse_zone_status_json(text="")
     testbase.assert_equal(parsed["is_loaded"], False)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_extract_record_data_text_reads_ipaddress_object():
+    """
+        MYT-646: ConvertTo-Json writes an A / AAAA record's address as
+        a System.Net.IPAddress object; its text is in
+        ``IPAddressToString``.  The plain-string shape still works.
+    """
+    as_object = {
+        "HostName": "www",
+        "RecordType": "A",
+        "RecordData": {
+            "IPv4Address": {
+                "Address": 91291595,
+                "AddressFamily": 2,
+                "IPAddressToString": "203.0.113.5",
+            },
+        },
+    }
+    testbase.assert_equal(
+        _extract_record_data_text(record=as_object), "203.0.113.5",
+    )
+    as_text = {
+        "HostName": "www",
+        "RecordType": "AAAA",
+        "RecordData": {"IPv6Address": "2001:db8::1"},
+    }
+    testbase.assert_equal(
+        _extract_record_data_text(record=as_text), "2001:db8::1",
+    )
+    return
+
+
+def test_remove_record_finds_address_serialised_as_object():
+    """
+        MYT-646: remove_record recognises an existing A record whose
+        address arrived as an IPAddress object (it used to report
+        SKIPPED "record not present").
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_records(
+        runner,
+        zone="example.com",
+        json_text=(
+            "["
+            "{\"HostName\":\"www\",\"RecordType\":\"A\","
+            "\"RecordData\":{\"IPv4Address\":{\"AddressFamily\":2,"
+            "\"IPAddressToString\":\"203.0.113.5\"}}}"
+            "]"
+        ),
+    )
+    record = WindowsDnsRecordSpec(
+        name="www", record_type="A", value="203.0.113.5",
+    )
+    manager = WindowsDnsServerManager(
+        runner=runner, config=WindowsDnsManagerConfig(elevated=True),
+    )
+    result = manager.remove_record(zone="example.com", record=record)
+    testbase.assert_equal(result.status, WindowsDnsActionStatus.SUCCESS)
     return

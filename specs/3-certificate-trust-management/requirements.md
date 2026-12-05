@@ -60,8 +60,10 @@ so that the host trusts certificates issued under that CA.
    `status=FAILED` and SHALL NOT invoke `Import-Certificate`.
 5. WHEN the SHA-256 fingerprint of the supplied certificate matches
    one already present in the target store (probed via
-   `Get-ChildItem '<store>' | Where-Object { $_.Thumbprint -eq
-   '<fp>' }`) THE SYSTEM SHALL return `status=SKIPPED` with
+   `Get-ChildItem '<store>' | Where-Object { <SHA-256 of $_.RawData>
+   -eq '<fp>' }`, computed in PowerShell; MYT-491, D38: the store's
+   `Thumbprint` is SHA-1 and never equals a SHA-256 value) THE SYSTEM
+   SHALL return `status=SKIPPED` with
    `fingerprint` populated.
 6. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN` with
    the would-have-been PowerShell argv recorded on `command` and
@@ -94,8 +96,9 @@ trust anchor by its Thumbprint, so that revocation is unambiguous.
    THE SYSTEM SHALL return `status=SKIPPED` and SHALL NOT invoke
    `Remove-Item`.
 4. WHEN a matching certificate is present THE SYSTEM SHALL run
-   `Get-ChildItem '<store>' | Where-Object { $_.Thumbprint -eq
-   '<fp>' } | Remove-Item -Force`.
+   `Get-ChildItem '<store>' | Where-Object { <SHA-256 of $_.RawData>
+   -eq '<fp>' -or $_.Thumbprint -eq '<fp>' } | Remove-Item -Force`
+   (MYT-491, D38).
 5. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`.
 6. THE SYSTEM SHALL apply the same elevation policy as Requirement
    1 (LocalMachine elevates, CurrentUser does not).
@@ -114,9 +117,10 @@ the trusted certificates in a named store.
    `WindowsCertTrustQueryError`.
 2. WHEN the store is supported THE SYSTEM SHALL invoke
    `Get-ChildItem '<store>' | Select-Object
-   Thumbprint,Subject,Issuer,NotBefore,NotAfter,SerialNumber,
-   PSPath,EnhancedKeyUsageList | ConvertTo-Json -Compress -Depth 5`
-   and parse the resulting JSON.
+   @{Name='Sha256';Expression={<SHA-256 of $_.RawData>}},Subject,
+   Issuer,NotBefore,NotAfter,SerialNumber,PSPath,EnhancedKeyUsageList
+   | ConvertTo-Json -Compress -Depth 5` and parse the resulting JSON;
+   each entry's `fingerprint` is the SHA-256 value (MYT-491, D38).
 3. WHEN the runner returns a non-zero exit THE SYSTEM SHALL return
    an empty list.
 4. WHEN `ConvertTo-Json` emits a single object (PowerShell's
@@ -205,8 +209,9 @@ structured metadata for a single certificate by its Thumbprint.
 1. THE SYSTEM SHALL accept fingerprints in colonised /
    non-colonised / prefixed forms, any case.
 2. THE SYSTEM SHALL normalise input to uppercase no-colon hex
-   (the Windows Thumbprint canonical form) before invoking
-   PowerShell.
+   before invoking PowerShell.  The public identifier is the SHA-256
+   fingerprint everywhere (MYT-491, D38); a 40-character SHA-1
+   `Thumbprint` is still accepted as lookup input.
 3. THE SYSTEM SHALL emit fingerprints on result objects in
    uppercase no-colon hex.
 

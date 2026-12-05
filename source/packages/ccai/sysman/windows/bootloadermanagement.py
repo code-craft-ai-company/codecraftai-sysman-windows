@@ -497,6 +497,32 @@ class WindowsBootloaderManager(BaseFeatureManager):
     status_class = WindowsBootloaderActionStatus
     feature_name = "bootloader-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsBootloaderManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsBootloaderManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsBootloaderManagerConfig()
+        elif not isinstance(config, WindowsBootloaderManagerConfig):
+            config = WindowsBootloaderManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------

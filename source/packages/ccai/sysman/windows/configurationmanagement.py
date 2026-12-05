@@ -71,6 +71,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -348,11 +349,11 @@ def _format_value_for_set_item(*, value, registry_type: str) -> str:
         return "@({})".format(joined)
     if registry_type == _REG_TYPE_MULTI_STRING:
         items = list(value)
-        escaped_items = ["'{}'".format(str(i).replace("'", "''")) for i in items]
+        escaped_items = ["'{}'".format(ps_escape_single_quoted(value=str(i))) for i in items]
         return "@({})".format(", ".join(escaped_items))
     # String / ExpandString
     text = str(value)
-    escaped = text.replace("'", "''")
+    escaped = ps_escape_single_quoted(value=text)
     return "'{}'".format(escaped)
 
 
@@ -360,7 +361,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
     """
         Escape a string for inclusion inside PowerShell single quotes.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 

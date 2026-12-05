@@ -519,8 +519,12 @@ def test_chown_recursive_appends_T_flag():
 
 def test_chmod_dispatches_icacls_grant_for_canonical_mode():
     """
-        chmod with a supported mode dispatches an ``icacls`` invocation
-        with the rendered grants from the partial mode-to-ACL table.
+        chmod with a supported mode dispatches ONE ``icacls``
+        invocation that sets the exact explicit DACL (MYT-286, D38):
+        ``/inheritance:r``, a ``/remove`` for every other explicit
+        principal (computed on the host from ``Get-Acl``), and
+        ``/grant:r`` for the owner, Users / SYSTEM / Administrators by
+        well-known SID.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -548,11 +552,35 @@ def test_chmod_dispatches_icacls_grant_for_canonical_mode():
     testbase.assert_equal(len(write_calls), 1)
     expected = _build_powershell_argv(
         script=(
-            "icacls 'C:\\test' /inheritance:r "
-            "/grant 'alice:(R,W)' /grant 'Users:(R)'"
+            "$ErrorActionPreference = 'Stop'; "
+            "$ccaiPath = 'C:\\test'; "
+            "$ccaiKeep = @(foreach ($ccaiName in @('alice', "
+            "'*S-1-5-32-545', '*S-1-5-18', '*S-1-5-32-544')) { "
+            "if ($ccaiName.StartsWith('*')) { $ccaiName.Substring(1) } "
+            "else { (New-Object System.Security.Principal.NTAccount("
+            "$ccaiName)).Translate("
+            "[System.Security.Principal.SecurityIdentifier]).Value } }); "
+            "$ccaiArgs = @($ccaiPath, '/inheritance:r'); "
+            "foreach ($ccaiSid in @((Get-Acl -LiteralPath $ccaiPath).Access "
+            "| Where-Object { -not $_.IsInherited } "
+            "| ForEach-Object { $_.IdentityReference.Translate("
+            "[System.Security.Principal.SecurityIdentifier]).Value } "
+            "| Sort-Object -Unique)) { "
+            "if ($ccaiKeep -contains $ccaiSid) "
+            "{ $ccaiArgs += @('/remove:d', ('*' + $ccaiSid)) } "
+            "else { $ccaiArgs += @('/remove', ('*' + $ccaiSid)) } }; "
+            "$ccaiArgs += @('/grant:r', 'alice:(R,W)', "
+            "'/grant:r', '*S-1-5-32-545:(R)', "
+            "'/grant:r', '*S-1-5-18:(F)', "
+            "'/grant:r', '*S-1-5-32-544:(F)'); "
+            "icacls.exe @ccaiArgs; "
+            "exit $LASTEXITCODE"
         ),
     )
     testbase.assert_equal(write_calls[0]["args"], expected)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_true("'Users:" not in script)
+    testbase.assert_true("/grant '" not in script)
     return
 
 
@@ -581,7 +609,9 @@ def test_chmod_unsupported_mode_returns_failed():
 def test_chmod_skipped_when_acl_already_matches():
     """
         chmod returns SKIPPED when ``Get-Acl`` already reports an
-        access string that contains every expected grant substring.
+        access string that contains every expected grant substring and
+        nothing else; an extra entry (MYT-286: chmod sets the exact
+        DACL) means the chmod runs.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -592,7 +622,8 @@ def test_chmod_skipped_when_acl_already_matches():
             "Owner": "alice",
             "Group": None,
             "AccessToString": (
-                "alice:(R,W)\nUsers:(R)\nSomethingElse:(F)"
+                "alice:(R,W)\n*S-1-5-32-545:(R)\n"
+                "*S-1-5-18:(F)\n*S-1-5-32-544:(F)"
             ),
         }),
         stderr="",
@@ -609,6 +640,29 @@ def test_chmod_skipped_when_acl_already_matches():
         if "/grant" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
+
+    extra_runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    extra_runner.results[tuple(_get_acl_argv(path="C:\\test"))] = RunResult(
+        exit_code=0,
+        stdout=json.dumps({
+            "Owner": "alice",
+            "Group": None,
+            "AccessToString": (
+                "alice:(R,W)\n*S-1-5-32-545:(R)\n"
+                "*S-1-5-18:(F)\n*S-1-5-32-544:(F)\nSomethingElse:(F)"
+            ),
+        }),
+        stderr="",
+    )
+    extra_manager = WindowsFilesystemManager(
+        runner=extra_runner, config=WindowsFilesystemManagerConfig(),
+    )
+    extra_result = extra_manager.chmod(path="C:\\test", mode=0o644)
+    testbase.assert_equal(
+        extra_result.status, WindowsFilesystemActionStatus.SUCCESS,
+    )
     return
 
 
@@ -616,17 +670,39 @@ def test_mode_to_icacls_grants_canonical_modes():
     """
         Each canonical mode produces the documented grant list.
     """
+    # MYT-286 (D38): well-known SIDs instead of the localised name
+    # 'Users'; SYSTEM and Administrators always keep full control.
     grants_644 = _mode_to_icacls_grants(mode_int=0o644)
-    testbase.assert_equal(grants_644, ["%OWNER%:(R,W)", "Users:(R)"])
+    testbase.assert_equal(
+        grants_644,
+        [
+            "%OWNER%:(R,W)", "*S-1-5-32-545:(R)",
+            "*S-1-5-18:(F)", "*S-1-5-32-544:(F)",
+        ],
+    )
 
     grants_755 = _mode_to_icacls_grants(mode_int=0o755)
-    testbase.assert_equal(grants_755, ["%OWNER%:(F)", "Users:(RX)"])
+    testbase.assert_equal(
+        grants_755,
+        [
+            "%OWNER%:(F)", "*S-1-5-32-545:(RX)",
+            "*S-1-5-18:(F)", "*S-1-5-32-544:(F)",
+        ],
+    )
 
     grants_700 = _mode_to_icacls_grants(mode_int=0o700)
-    testbase.assert_equal(grants_700, ["%OWNER%:(F)"])
+    testbase.assert_equal(
+        grants_700, ["%OWNER%:(F)", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"],
+    )
 
     grants_777 = _mode_to_icacls_grants(mode_int=0o777)
-    testbase.assert_equal(grants_777, ["%OWNER%:(F)", "Users:(F)"])
+    testbase.assert_equal(
+        grants_777,
+        [
+            "%OWNER%:(F)", "*S-1-5-32-545:(F)",
+            "*S-1-5-18:(F)", "*S-1-5-32-544:(F)",
+        ],
+    )
 
     no_match = _mode_to_icacls_grants(mode_int=0o641)
     testbase.assert_equal(no_match, None)

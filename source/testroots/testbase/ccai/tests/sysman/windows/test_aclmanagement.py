@@ -14,6 +14,8 @@ from ccai import testbase
 from ccai.interfaces.icommandrunner import RunResult
 
 from ccai.sysman.windows.aclmanagement import (
+    _parse_ace_record,
+    _rights_tokens_from_mask,
     WindowsAceInheritance,
     WindowsAcePermission,
     WindowsAceSpec,
@@ -313,8 +315,9 @@ def test_list_aces_returns_full_set():
 
 def test_set_acl_invokes_set_acl():
     """
-        set_acl dispatches icacls /reset followed by icacls /grant:r
-        per ACE.
+        set_acl applies the whole ACL in ONE PowerShell script ending
+        in a single ``Set-Acl`` call (MYT-644, D38): no ``icacls
+        /reset`` followed by one ``icacls`` per ACE.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -344,22 +347,95 @@ def test_set_acl_invokes_set_acl():
     icacls_calls = [
         c for c in runner.calls if c["args"][0] == "icacls.exe"
     ]
-    # One /reset, two /grant:r writes.
-    testbase.assert_equal(len(icacls_calls), 3)
-    testbase.assert_equal(
-        icacls_calls[0]["args"],
-        ["icacls.exe", "C:\\Data", "/reset"],
+    testbase.assert_equal(icacls_calls, [])
+    write_calls = [
+        c for c in runner.calls if "Set-Acl" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    expected_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$ccaiAcl = Get-Acl -LiteralPath 'C:\\Data'; "
+        "$ccaiAcl.SetAccessRuleProtection($false, $true); "
+        "foreach ($ccaiRule in @($ccaiAcl.Access "
+        "| Where-Object { -not $_.IsInherited })) "
+        "{ [void]$ccaiAcl.RemoveAccessRuleSpecific($ccaiRule) }; "
+        "$ccaiAcl.AddAccessRule((New-Object "
+        "System.Security.AccessControl.FileSystemAccessRule("
+        "'DOMAIN\\alice', "
+        "[System.Security.AccessControl.FileSystemRights]'Modify', "
+        "[System.Security.AccessControl.InheritanceFlags]'None', "
+        "[System.Security.AccessControl.PropagationFlags]'None', "
+        "[System.Security.AccessControl.AccessControlType]'Allow'))); "
+        "$ccaiAcl.AddAccessRule((New-Object "
+        "System.Security.AccessControl.FileSystemAccessRule("
+        "'BUILTIN\\Users', "
+        "[System.Security.AccessControl.FileSystemRights]'ReadAndExecute', "
+        "[System.Security.AccessControl.InheritanceFlags]'None', "
+        "[System.Security.AccessControl.PropagationFlags]'None', "
+        "[System.Security.AccessControl.AccessControlType]'Allow'))); "
+        "Set-Acl -LiteralPath 'C:\\Data' -AclObject $ccaiAcl"
     )
     testbase.assert_equal(
-        icacls_calls[1]["args"],
-        ["icacls.exe", "C:\\Data", "/grant:r", "DOMAIN\\alice:(M)"],
+        write_calls[0]["args"],
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            expected_script,
+        ],
     )
-    testbase.assert_equal(
-        icacls_calls[2]["args"],
-        ["icacls.exe", "C:\\Data", "/grant:r", "BUILTIN\\Users:(RX)"],
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    return
+
+
+def test_set_acl_is_one_write_with_deny_and_inheritance():
+    """
+        MYT-644 (D38): a multi-ACE spec with deny and inherited ACEs is
+        still exactly one write (one ``Set-Acl``), carrying each ACE's
+        control type and inheritance flags; a failing write is
+        reported FAILED and nothing else is dispatched after it.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=1, stdout="", stderr="denied"),
     )
-    for call in icacls_calls:
-        testbase.assert_equal(call["elevated"], True)
+    _seed_minimal_acl(runner, "C:\\Data")
+    manager = WindowsAclManager(
+        runner=runner,
+        config=WindowsAclManagerConfig(elevated=True),
+    )
+    spec = [
+        WindowsAceSpec(
+            principal="BUILTIN\\Administrators",
+            permission=WindowsAcePermission.ALLOW,
+            rights=["FullControl"],
+            inheritance=WindowsAceInheritance.BOTH,
+        ),
+        WindowsAceSpec(
+            principal="O'Brien",
+            permission=WindowsAcePermission.DENY,
+            rights=["Write", "Delete"],
+            inheritance=WindowsAceInheritance.OBJECT_INHERIT,
+        ),
+    ]
+    result = manager.set_acl(path="C:\\Data", acl_spec=spec)
+    testbase.assert_equal(result.status, WindowsAclActionStatus.FAILED)
+    writes = [
+        c for c in runner.calls
+        if c["args"][0] == "icacls.exe" or "Set-Acl" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(writes), 1)
+    script = writes[0]["args"][-1]
+    testbase.assert_equal(script.count("Set-Acl"), 1)
+    testbase.assert_equal(script.count("AddAccessRule"), 2)
+    testbase.assert_true(
+        "[System.Security.AccessControl.InheritanceFlags]"
+        "'ContainerInherit, ObjectInherit'" in script,
+    )
+    testbase.assert_true(
+        "'O''Brien', "
+        "[System.Security.AccessControl.FileSystemRights]'Write, Delete', "
+        "[System.Security.AccessControl.InheritanceFlags]'ObjectInherit', "
+        "[System.Security.AccessControl.PropagationFlags]'None', "
+        "[System.Security.AccessControl.AccessControlType]'Deny'" in script,
+    )
     return
 
 
@@ -855,4 +931,56 @@ def test_unknown_rights_token_returns_failed():
         c for c in runner.calls if c["args"][0] == "icacls.exe"
     ]
     testbase.assert_equal(icacls_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_numeric_file_system_rights_are_decoded():
+    """
+        MYT-644: Windows PowerShell 5.1 serialises FileSystemRights as
+        a number.  It is decoded into the symbolic tokens (in the
+        order the enum prints them) so that comparisons with a
+        requested ACE work.
+    """
+    testbase.assert_equal(
+        _rights_tokens_from_mask(mask=2032127), ["FullControl"],
+    )
+    testbase.assert_equal(
+        _rights_tokens_from_mask(mask=1245631), ["Modify", "Synchronize"],
+    )
+    testbase.assert_equal(
+        _rights_tokens_from_mask(mask=1179817),
+        ["ReadAndExecute", "Synchronize"],
+    )
+    testbase.assert_equal(_rights_tokens_from_mask(mask=131209), ["Read"])
+
+    ace = _parse_ace_record(
+        record={
+            "FileSystemRights": 1245631,
+            "AccessControlType": 0,
+            "IdentityReference": {"Value": "BUILTIN\\Users"},
+            "IsInherited": False,
+            "InheritanceFlags": 0,
+            "PropagationFlags": 0,
+        },
+    )
+    testbase.assert_equal(ace.principal, "BUILTIN\\Users")
+    testbase.assert_equal(ace.permission, WindowsAcePermission.ALLOW)
+    testbase.assert_equal(ace.rights, ["Modify", "Synchronize"])
+    return
+
+
+def test_numeric_rights_with_unnamed_bits_stay_numeric():
+    """
+        MYT-644: a value with bits no FileSystemRights name covers
+        (generic rights) is kept as the number in text form, as the
+        enum's own ToString() prints it.
+    """
+    testbase.assert_equal(
+        _rights_tokens_from_mask(mask=268435456), ["268435456"],
+    )
+    testbase.assert_equal(_rights_tokens_from_mask(mask=0), [])
     return

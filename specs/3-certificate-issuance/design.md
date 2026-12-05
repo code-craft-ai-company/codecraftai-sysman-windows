@@ -164,10 +164,10 @@ class WindowsCertIssuanceQueryError(Exception):
 |------|---------|
 | `request_certificate` (self-signed) | `New-SelfSignedCertificate -Subject 'CN=<cn>' -CertStoreLocation 'Cert:\<store>' -DnsName @(<sans>) -KeyAlgorithm RSA -KeyLength <bits>` |
 | `request_certificate` (AD CS) | `Set-Content` to write CSR INF -> `certreq.exe -new <inf> <reqout>` -> `certreq.exe -submit -config <ca> <reqout> <cerout>` |
-| `renew_certificate` | `Get-ChildItem 'Cert:\<store>' \| Where-Object Subject -like '*CN=<cn>*' \| ForEach-Object { New-SelfSignedCertificate -CloneCert $_ -CertStoreLocation 'Cert:\<store>' }` |
-| `revoke_certificate` (local) | `Get-ChildItem 'Cert:\<store>' \| Where-Object Subject -like '*<alias>*' \| Remove-Item` |
+| `renew_certificate` | `$cert = Get-ChildItem 'Cert:\<store>' \| Where-Object { $_.FriendlyName -eq '<alias>' } \| Sort-Object NotAfter -Descending \| Select-Object -First 1; New-SelfSignedCertificate -CloneCert $cert -CertStoreLocation 'Cert:\<store>' -FriendlyName '<alias>'` (MYT-196) |
+| `revoke_certificate` (local) | `Get-ChildItem 'Cert:\<store>' \| Where-Object { $_.FriendlyName -eq '<alias>' } \| Remove-Item` (MYT-196) |
 | `revoke_certificate` (AD CS) | `certreq.exe -revoke -config <ca> <serial> [-reason <r>]` |
-| `get_certificate` | `Get-ChildItem 'Cert:\<store>' -Recurse \| Where-Object Thumbprint -eq <fp> -or Subject -like '*<alias>*' \| ConvertTo-Json -Compress -Depth 5` |
+| `get_certificate` | `Get-ChildItem 'Cert:\<store>' -Recurse \| Where-Object { $_.FriendlyName -eq '<alias>' } \| Sort-Object NotAfter -Descending \| Select-Object -First 1 \| ConvertTo-Json -Compress -Depth 5` (MYT-196) |
 | `list_certificates` | `Get-ChildItem 'Cert:\<store>' \| Select-Object Thumbprint,Subject,Issuer,NotBefore,NotAfter,SerialNumber,DnsNameList,SignatureAlgorithm,PSPath \| ConvertTo-Json -Compress -Depth 5` |
 | `export_certificate` (cert only) | `Export-Certificate -Cert $cert -FilePath '<path>'` |
 | `export_certificate` (cert+key) | `Export-PfxCertificate -Cert $cert -FilePath '<path>' -Password (ConvertTo-SecureString -String <stdin> -AsPlainText -Force)` |
@@ -291,8 +291,10 @@ class ICommandRunner(Protocol):
 ### Idempotency Guards
 
 Before requesting / renewing, the manager looks up the existing
-certificate via `Get-ChildItem ... | Where-Object Subject -like
-'*<cn>*'` and parses `NotAfter` from the JSON output.
+certificate via `Get-ChildItem ... | Where-Object { $_.FriendlyName
+-eq '<alias>' }` (newest `NotAfter` first; the alias is stored in
+`FriendlyName` by request / renew / import, MYT-196, D38) and parses
+`NotAfter` from the JSON output.
 
 Before importing, the manager looks up the source's Thumbprint via
 PowerShell's `(Get-PfxCertificate -FilePath '<path>').Thumbprint`

@@ -41,6 +41,7 @@
 
 import base64
 import json
+import ntpath
 import os
 
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from ccai.sysman.common.vpnclientmanagerconfig import VPNClientManagerConfig
 from ccai.sysman.common.vpnclientqueryerror import VPNClientQueryError
 from ccai.sysman.common.vpnclientstatus import VPNClientStatus
 from ccai.sysman.common.vpnprovider import VPNProvider
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # Re-export shared contract types under Windows-prefixed aliases so
@@ -99,6 +101,16 @@ _DEFAULT_AUTHKEY_FILE = "C:\\Windows\\Temp\\codecraftai-vpn-msi\\tailscale-authk
 # <version>.msi`` form does not exist on ``pkgs.tailscale.com`` and
 # 404s.
 _DEFAULT_TAILSCALE_MSI_ARCH = "amd64"
+
+# Well-known SIDs used when the manager restricts the MSI cache
+# directory and the staged auth-key file.  SIDs (not names) are used
+# because the group names are localised.
+_SID_BUILTIN_ADMINISTRATORS = "S-1-5-32-544"
+_SID_LOCAL_SYSTEM = "S-1-5-18"
+
+# Exit codes of the hardening preludes (Win32 error values).
+_EXIT_UNTRUSTED_DIRECTORY = 5        # ERROR_ACCESS_DENIED
+_EXIT_UNTRUSTED_INSTALLER = 13       # ERROR_INVALID_DATA
 
 # Stable Tailscale MSI URL pattern.  The published artifacts are
 # ``tailscale-setup-<version>-<arch>.msi`` (and ``tailscale-setup-
@@ -159,6 +171,27 @@ class WindowsVPNClientManagerConfig(VPNClientManagerConfig):
                                    Tailscale MSI file name (the
                                    published artifacts are
                                    arch-qualified).
+        :param verify_msi_signature: When True (the default) a
+                                     downloaded MSI is installed only
+                                     if ``Get-AuthenticodeSignature``
+                                     reports its signature as
+                                     ``Valid``.  Set False only for an
+                                     installer that is known to be
+                                     unsigned.
+        :param tailscale_msi_signer: Optional text that must occur in
+                                     the subject of the certificate
+                                     that signed the Tailscale MSI
+                                     (for example the publisher's
+                                     organisation name).  ``None``
+                                     accepts any valid signer.
+        :param twingate_msi_signer: Same as ``tailscale_msi_signer``
+                                    for the Twingate Connector MSI.
+
+        The directory named by ``msi_cache_dir`` is owned by the
+        manager: it is created when missing, refused when it already
+        exists and is not owned by an administrator, and its ACL is
+        restricted to ``Administrators`` and ``SYSTEM``.  The auth key
+        is staged in a file whose ACL is restricted the same way.
     """
     tailscale_service_name: str = _DEFAULT_TAILSCALE_SERVICE
     twingate_service_name: str = _DEFAULT_TWINGATE_SERVICE
@@ -171,6 +204,9 @@ class WindowsVPNClientManagerConfig(VPNClientManagerConfig):
     twingate_state_dir: str = _DEFAULT_TWINGATE_STATE_DIR
     authkey_file_path: str = _DEFAULT_AUTHKEY_FILE
     tailscale_msi_arch: str = _DEFAULT_TAILSCALE_MSI_ARCH
+    verify_msi_signature: bool = True
+    tailscale_msi_signer: Optional[str] = None
+    twingate_msi_signer: Optional[str] = None
 
 
 # ----------------------------------------------------------------------
@@ -186,7 +222,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped text.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -480,6 +516,8 @@ class WindowsVPNClientManager(VPNClientManagementBase):
             msi_url=msi_url,
             msi_path=msi_path,
             cache_dir=cfg.msi_cache_dir,
+            verify_signature=cfg.verify_msi_signature,
+            expected_signer=cfg.tailscale_msi_signer,
         )
         command = self._build_powershell_argv(script=script)
         detail = "install_tailscale:{}".format(effective_version)
@@ -548,6 +586,8 @@ class WindowsVPNClientManager(VPNClientManagementBase):
             msi_url=msi_url,
             msi_path=msi_path,
             cache_dir=cfg.msi_cache_dir,
+            verify_signature=cfg.verify_msi_signature,
+            expected_signer=cfg.twingate_msi_signer,
         )
         command = self._build_powershell_argv(script=script)
         detail = "install_twingate_connector:{}".format(effective_version)
@@ -987,9 +1027,10 @@ class WindowsVPNClientManager(VPNClientManagementBase):
         # Stage the auth key to a file so it never appears on the
         # ``tailscale up`` process command line.  The file is removed
         # immediately after the bring-up attempt, success or failure.
-        stage_script = self._render_set_content_script(
+        stage_script = self._render_stage_secret_file_script(
             path=cfg.authkey_file_path,
             body=authkey,
+            owned_directory=cfg.msi_cache_dir,
         )
         stage_command = self._build_powershell_argv(script=stage_script)
         result_stage = self._dispatch_write_with_elevation_check(
@@ -1500,45 +1541,228 @@ class WindowsVPNClientManager(VPNClientManagementBase):
     # Rendering
     # ------------------------------------------------------------------
 
+    def _render_secure_directory_prelude(
+        self,
+        *,
+        path: str,
+        always_restrict: bool,
+    ) -> str:
+        """
+            Render the PowerShell statements that make ``path`` a
+            directory only administrators can write to, or stop the
+            script.
+
+            A directory under a world-writable parent (the default
+            cache lives under ``C:\\Windows\\Temp``) can be created
+            ahead of time by an unprivileged user, who then owns it and
+            controls its ACL.  The prelude therefore:
+
+            * sets ``$ErrorActionPreference = 'Stop'`` for the script;
+            * when the directory exists, exits with
+              ``ERROR_ACCESS_DENIED`` unless its owner is
+              ``Administrators``, ``SYSTEM`` or the account running
+              the script;
+            * when it does not exist, creates it (``New-Item`` without
+              ``-Force``, so losing a creation race fails the script);
+            * removes inherited ACEs and grants ``Administrators`` and
+              ``SYSTEM`` full control, for a directory it created and,
+              with ``always_restrict``, for an existing one too.
+
+            The fragment ends with ``; `` so further statements can be
+            appended.
+
+            :param path: The directory.
+            :param always_restrict: Restrict the ACL of an existing
+                                    directory as well.  Pass True only
+                                    for a directory the manager owns.
+
+            :returns: The PowerShell fragment.
+        """
+        escaped_dir = _ps_escape_single_quoted(value=path)
+        if always_restrict is True:
+            restrict_token = "$true"
+        else:
+            restrict_token = "$false"
+        rtnval = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$ccaiDir = '{dir}'; "
+            "$ccaiRestrict = {restrict}; "
+            "$ccaiTrusted = @('{admins}', '{system}', "
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent()"
+            ".User.Value); "
+            "if (Test-Path -LiteralPath $ccaiDir) {{ "
+            "$ccaiOwner = (Get-Acl -LiteralPath $ccaiDir).GetOwner("
+            "[System.Security.Principal.SecurityIdentifier]).Value; "
+            "if ($ccaiTrusted -notcontains $ccaiOwner) {{ "
+            "[Console]::Error.WriteLine('refusing to use ' + $ccaiDir + "
+            "': owner ' + $ccaiOwner + ' is not an administrator'); "
+            "exit {denied} }} "
+            "}} else {{ "
+            "New-Item -ItemType Directory -Path $ccaiDir | Out-Null; "
+            "$ccaiRestrict = $true "
+            "}}; "
+            "if ($ccaiRestrict) {{ "
+            "& icacls.exe $ccaiDir /inheritance:r "
+            "/grant:r '*{admins}:(OI)(CI)F' "
+            "/grant:r '*{system}:(OI)(CI)F' | Out-Null; "
+            "if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} "
+            "}}; "
+        ).format(
+            dir=escaped_dir,
+            restrict=restrict_token,
+            admins=_SID_BUILTIN_ADMINISTRATORS,
+            system=_SID_LOCAL_SYSTEM,
+            denied=_EXIT_UNTRUSTED_DIRECTORY,
+        )
+        return rtnval
+
     def _render_install_msi_script(
         self,
         *,
         msi_url: str,
         msi_path: str,
         cache_dir: str,
+        verify_signature: bool = True,
+        expected_signer: Optional[str] = None,
     ) -> str:
         """
-            Render the PowerShell script that creates the cache
-            directory, downloads the MSI, and runs ``msiexec /i ...
-            /quiet /norestart``.
+            Render the PowerShell script that secures the cache
+            directory, downloads the MSI, checks its Authenticode
+            signature, and runs ``msiexec /i ... /quiet /norestart``.
+
+            The MSI is installed elevated, so nothing an unprivileged
+            user can influence may sit between the download and
+            ``msiexec``: the cache directory is restricted first (see
+            :meth:`_render_secure_directory_prelude`), a file already
+            present under the MSI's name is removed so the download
+            creates a fresh one, and the script stops on the first
+            error (a failed download never falls through to
+            ``msiexec``).
 
             :param msi_url: Download URL.
             :param msi_path: Destination path for the MSI on disk.
             :param cache_dir: MSI cache directory.
+            :param verify_signature: Require a ``Valid`` Authenticode
+                                     signature before installing.
+            :param expected_signer: Optional text that must occur in
+                                    the signing certificate's subject.
 
             :returns: The PowerShell scriptblock.
         """
-        escaped_cache = _ps_escape_single_quoted(value=cache_dir)
         escaped_url = _ps_escape_single_quoted(value=msi_url)
         escaped_path = _ps_escape_single_quoted(value=msi_path)
+        prelude = self._render_secure_directory_prelude(
+            path=cache_dir,
+            always_restrict=True,
+        )
+
+        verify_fragment = ""
+        if verify_signature is True:
+            verify_fragment = (
+                "$ccaiSig = Get-AuthenticodeSignature -FilePath '{path}'; "
+                "if ($ccaiSig.Status -ne 'Valid') {{ "
+                "[Console]::Error.WriteLine('MSI signature is not valid: ' "
+                "+ $ccaiSig.Status); "
+                "exit {untrusted} }}; "
+            ).format(
+                path=escaped_path,
+                untrusted=_EXIT_UNTRUSTED_INSTALLER,
+            )
+            if expected_signer is not None and len(expected_signer) > 0:
+                verify_fragment = verify_fragment + (
+                    "if ($ccaiSig.SignerCertificate.Subject.IndexOf("
+                    "'{signer}', [System.StringComparison]::OrdinalIgnoreCase)"
+                    " -lt 0) {{ "
+                    "[Console]::Error.WriteLine('MSI signer is not the "
+                    "expected publisher: ' "
+                    "+ $ccaiSig.SignerCertificate.Subject); "
+                    "exit {untrusted} }}; "
+                ).format(
+                    signer=_ps_escape_single_quoted(value=expected_signer),
+                    untrusted=_EXIT_UNTRUSTED_INSTALLER,
+                )
+
         # ``msiexec`` exit code 0 (success) and 3010 (success, reboot
         # required) are the only non-failure outcomes.  The script
         # propagates any other code via ``exit`` so a failed install is
         # never mapped to SUCCESS by the dispatch layer.
         rtnval = (
-            "New-Item -ItemType Directory -Force -Path '{cache}' "
-            "| Out-Null; "
+            "{prelude}"
+            "if (Test-Path -LiteralPath '{path}') "
+            "{{ Remove-Item -LiteralPath '{path}' -Force }}; "
             "Invoke-WebRequest -Uri '{url}' -OutFile '{path}'; "
+            "{verify}"
             "$proc = Start-Process -FilePath 'msiexec.exe' "
             "-ArgumentList @('/i','{path}','/quiet','/norestart') "
             "-Wait -PassThru; "
             "if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) "
             "{{ exit $proc.ExitCode }}"
         ).format(
-            cache=escaped_cache,
+            prelude=prelude,
+            verify=verify_fragment,
             url=escaped_url,
             path=escaped_path,
         )
+        return rtnval
+
+    def _render_stage_secret_file_script(
+        self,
+        *,
+        path: str,
+        body: str,
+        owned_directory: str,
+    ) -> str:
+        """
+            Render a PowerShell script that writes a secret (the
+            Tailscale auth key) to ``path`` so that only
+            ``Administrators`` and ``SYSTEM`` can read it.
+
+            The parent directory goes through
+            :meth:`_render_secure_directory_prelude`; its ACL is
+            restricted when the script creates it or when it is the
+            manager's own ``owned_directory`` (an operator-chosen,
+            already existing directory elsewhere is only checked for an
+            administrator owner, never re-ACLed).  A file already at
+            ``path`` is removed, a new one is created (``New-Item``
+            without ``-Force``), its ACL is reduced to
+            ``Administrators`` and ``SYSTEM``, and only then is the
+            content written.
+
+            :param path: Destination file path.
+            :param body: The secret.
+            :param owned_directory: The directory the manager owns
+                                    (``msi_cache_dir``).
+
+            :returns: The PowerShell scriptblock.
+        """
+        parent_dir = ntpath.dirname(path)
+        owned_normalised = ntpath.normcase(
+            ntpath.normpath(owned_directory),
+        )
+        parent_normalised = ntpath.normcase(ntpath.normpath(parent_dir))
+        if len(parent_dir) == 0:
+            # A bare file name: there is no directory to vet.
+            prelude = "$ErrorActionPreference = 'Stop'; "
+        else:
+            prelude = self._render_secure_directory_prelude(
+                path=parent_dir,
+                always_restrict=(parent_normalised == owned_normalised),
+            )
+        escaped_path = _ps_escape_single_quoted(value=path)
+        create_fragment = (
+            "if (Test-Path -LiteralPath '{path}') "
+            "{{ Remove-Item -LiteralPath '{path}' -Force }}; "
+            "New-Item -ItemType File -Path '{path}' | Out-Null; "
+            "& icacls.exe '{path}' /inheritance:r "
+            "/grant:r '*{admins}:F' /grant:r '*{system}:F' | Out-Null; "
+            "if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; "
+        ).format(
+            path=escaped_path,
+            admins=_SID_BUILTIN_ADMINISTRATORS,
+            system=_SID_LOCAL_SYSTEM,
+        )
+        write_fragment = self._render_set_content_script(path=path, body=body)
+        rtnval = prelude + create_fragment + write_fragment
         return rtnval
 
     def _render_uninstall_msi_script(self, *, product_name: str) -> str:

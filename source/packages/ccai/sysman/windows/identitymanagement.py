@@ -70,13 +70,15 @@
         terminal.
 
     Password handling:
-        Plaintext passwords appear inside the PowerShell scriptblock
-        as ``ConvertTo-SecureString -AsPlainText -Force '<pw>'``.
-        The argv recorded on the result is sanitised: every embedded
-        plaintext password value is replaced with ``<redacted>``
-        before the argv is captured on
-        :class:`WindowsIdentityActionResult`.  This mirrors the
-        pattern from :class:`WindowsUserGroupManager`.
+        The admin password never appears on the argv.  The scriptblock
+        reads it from the runner's ``stdin`` channel as
+        ``ConvertTo-SecureString -AsPlainText -Force
+        ([Console]::In.ReadLine())`` and the plaintext is passed as the
+        runner's ``stdin`` payload (the same route as
+        :mod:`ccai.sysman.windows.certificateissuance`).  The argv
+        recorded on the result is still passed through the
+        ``<redacted>`` sanitiser as a defence in depth.  This mirrors
+        the pattern from :class:`WindowsUserGroupManager`.
 
     RSAT availability:
         ``Get-ADUser`` and ``Get-ADGroup`` require the RSAT Active
@@ -104,6 +106,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -118,6 +121,15 @@ _PS_COMMAND = "-Command"
 # Sentinel placed into the recorded argv anywhere a password value
 # would otherwise appear.
 _REDACTED = "<redacted>"
+
+# Prelude that reads the plaintext password from the runner's stdin
+# channel (MYT-250, D38) so it never appears on the powershell.exe
+# command line.  ``[Console]::In`` is the process's standard input
+# (.NET ``System.Console.In``); the runner feeds the password there.
+_STDIN_SECURE_STRING_PRELUDE = (
+    "$pw = ConvertTo-SecureString -AsPlainText -Force "
+    "([Console]::In.ReadLine()); "
+)
 
 # Pattern used to locate
 # ``ConvertTo-SecureString -AsPlainText -Force '<pw>'`` invocations
@@ -210,11 +222,11 @@ class WindowsRealmJoinSpec:
                            PSCredential.  Should be in
                            ``DOMAIN\\user`` or ``user@DOMAIN`` form
                            when joining a different forest.
-        :param admin_password: Administrator password.  Lands inside
-                               the scriptblock as
-                               ``ConvertTo-SecureString
-                               -AsPlainText -Force '<pw>'``; redacted
-                               in the recorded argv.
+        :param admin_password: Administrator password.  Delivered on
+                               the runner's ``stdin`` and read by
+                               the scriptblock with
+                               ``[Console]::In.ReadLine()``; never
+                               on the argv.
         :param computer_name: Optional ``-NewName`` override (renames
                               the computer during the join).
         :param ou_path: Optional ``-OUPath`` value.
@@ -367,7 +379,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped text.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -488,11 +500,11 @@ class WindowsIdentityManager(BaseFeatureManager):
         """
             Join the host to ``spec.realm`` via ``Add-Computer``.
 
-            The admin password is wrapped inside the scriptblock as
-            ``ConvertTo-SecureString -AsPlainText -Force '<pw>'`` and
+            The admin password is delivered on the runner's ``stdin``,
+            read by the scriptblock with ``ConvertTo-SecureString
+            -AsPlainText -Force ([Console]::In.ReadLine())`` and
             combined with ``spec.admin_user`` to build a
-            ``PSCredential``.  The recorded argv replaces every
-            embedded plaintext password with ``<redacted>``.
+            ``PSCredential``.  It never appears on the argv.
             Idempotent: when ``Win32_ComputerSystem`` already shows
             the host joined to ``spec.realm``, returns ``SKIPPED``.
 
@@ -528,6 +540,7 @@ class WindowsIdentityManager(BaseFeatureManager):
         run_result = self._runner.run(
             list(full_command),
             elevated=self._config.elevated,
+            stdin=spec.admin_password,
         )
 
         if run_result.exit_code == 0:
@@ -566,8 +579,9 @@ class WindowsIdentityManager(BaseFeatureManager):
             ``Remove-Computer``.
 
             :param admin_user: Administrator login.
-            :param admin_password: Administrator password (redacted in
-                                   the recorded argv).
+            :param admin_password: Administrator password (delivered
+                                   on the runner's ``stdin``, never
+                                   on the argv).
             :param realm: Optional realm guard.  When supplied and the
                           current realm differs (case-insensitive),
                           returns ``SKIPPED``.
@@ -616,6 +630,7 @@ class WindowsIdentityManager(BaseFeatureManager):
         run_result = self._runner.run(
             list(full_command),
             elevated=self._config.elevated,
+            stdin=admin_password,
         )
 
         if run_result.exit_code == 0:
@@ -868,12 +883,10 @@ class WindowsIdentityManager(BaseFeatureManager):
         """
         escaped_realm = _ps_escape_single_quoted(value=spec.realm)
         escaped_user = _ps_escape_single_quoted(value=spec.admin_user)
-        escaped_pw = _ps_escape_single_quoted(value=spec.admin_password)
-
         prelude = (
-            "$pw = ConvertTo-SecureString -AsPlainText -Force '{pw}'; "
-            "$cred = New-Object System.Management.Automation.PSCredential('{user}', $pw); "
-        ).format(pw=escaped_pw, user=escaped_user)
+            _STDIN_SECURE_STRING_PRELUDE
+            + "$cred = New-Object System.Management.Automation.PSCredential('{user}', $pw); "
+        ).format(user=escaped_user)
 
         fragments: list[str] = []
         fragments.append("Add-Computer")
@@ -915,14 +928,13 @@ class WindowsIdentityManager(BaseFeatureManager):
             :returns: The scriptblock text.
         """
         escaped_user = _ps_escape_single_quoted(value=admin_user)
-        escaped_pw = _ps_escape_single_quoted(value=admin_password)
 
         rtnval = (
-            "$pw = ConvertTo-SecureString -AsPlainText -Force '{pw}'; "
-            "$cred = New-Object System.Management.Automation.PSCredential('{user}', $pw); "
+            _STDIN_SECURE_STRING_PRELUDE
+            + "$cred = New-Object System.Management.Automation.PSCredential('{user}', $pw); "
             "Remove-Computer -UnjoinDomainCredential $cred "
             "-PassThru -Force -Restart:$false"
-        ).format(pw=escaped_pw, user=escaped_user)
+        ).format(user=escaped_user)
         return rtnval
 
     # ------------------------------------------------------------------

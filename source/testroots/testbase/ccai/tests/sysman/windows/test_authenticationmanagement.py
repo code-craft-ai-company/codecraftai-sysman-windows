@@ -120,26 +120,23 @@ _SAMPLE_LSA_JSON = "[\"msv1_0\", \"kerberos\", \"negoextender\"]"
 
 def _expected_export_argv() -> list:
     """
-        The argv ``secedit /export`` should be invoked with.
+        The argv of the ``secedit /export`` session (MYT-285, D38: one
+        PowerShell script that exports into a per-run private
+        directory and prints the INF).
     """
-    rtnval = [
-        "secedit.exe", "/export",
-        "/cfg", r"C:\Windows\Temp\codecraftai-secedit.cfg",
-        "/quiet",
-    ]
+    manager = WindowsAuthenticationManager(
+        runner=_MockCommandRunner(),
+        config=WindowsAuthenticationManagerConfig(),
+    )
+    rtnval = manager._build_secedit_export_command()
     return rtnval
 
 
-def _expected_get_content_argv() -> list:
+def _is_configure_call(call: dict) -> bool:
     """
-        The argv ``Get-Content -Raw`` should be invoked with.
+        True for the ``secedit /configure`` session call.
     """
-    rtnval = [
-        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-        "Get-Content -Path '{}' -Raw".format(
-            r"C:\Windows\Temp\codecraftai-secedit.cfg",
-        ),
-    ]
+    rtnval = "/configure /db $ccaiSdb /cfg $ccaiCfg" in call["args"][-1]
     return rtnval
 
 
@@ -168,8 +165,7 @@ def _build_default_runner() -> _MockCommandRunner:
         :returns: The mock runner.
     """
     runner = _MockCommandRunner()
-    runner.results[tuple(_expected_export_argv())] = _ok()
-    runner.results[tuple(_expected_get_content_argv())] = _ok(
+    runner.results[tuple(_expected_export_argv())] = _ok(
         stdout=_SAMPLE_INF,
     )
     runner.results[tuple(_expected_get_lsa_argv())] = _ok(
@@ -246,8 +242,7 @@ def test_set_auth_config_invokes_secedit_configure():
 
     testbase.assert_equal(result.status, WindowsAuthActionStatus.SUCCESS)
     configure_calls = [
-        call for call in runner.calls
-        if call["args"][:2] == ["secedit.exe", "/configure"]
+        call for call in runner.calls if _is_configure_call(call)
     ]
     testbase.assert_equal(len(configure_calls), 1)
     testbase.assert_true(configure_calls[0]["elevated"])
@@ -278,8 +273,7 @@ def test_set_auth_config_skipped_when_match():
 
     testbase.assert_equal(result.status, WindowsAuthActionStatus.SKIPPED)
     configure_calls = [
-        call for call in runner.calls
-        if call["args"][:2] == ["secedit.exe", "/configure"]
+        call for call in runner.calls if _is_configure_call(call)
     ]
     testbase.assert_equal(len(configure_calls), 0)
     return
@@ -309,8 +303,7 @@ def test_set_auth_config_dry_run():
 
     testbase.assert_equal(result.status, WindowsAuthActionStatus.DRY_RUN)
     configure_calls = [
-        call for call in runner.calls
-        if call["args"][:2] == ["secedit.exe", "/configure"]
+        call for call in runner.calls if _is_configure_call(call)
     ]
     testbase.assert_equal(len(configure_calls), 0)
     return
@@ -489,7 +482,9 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         args = call["args"]
-        if len(args) >= 2 and args[0] == "secedit.exe" and args[1] == "/export":
+        if len(args) > 0 and "/export /cfg $ccaiCfg" in args[-1]:
+            testbase.assert_false(call["elevated"])
+        if len(args) > 0 and "/validate $ccaiCfg" in args[-1]:
             testbase.assert_false(call["elevated"])
         if len(args) > 0:
             command_text = args[-1]
@@ -506,20 +501,27 @@ def test_failed_command_surfaces_stderr():
         A non-zero runner exit on a write surfaces as
         ``status=FAILED`` with ``stderr`` populated.
     """
-    runner = _build_default_runner()
+    inner = _build_default_runner()
 
-    # Pre-seed a successful Set-Content for the cfg write so the
-    # configure step is reached, then have configure fail.
-    configure_argv = (
-        "secedit.exe", "/configure",
-        "/db", r"C:\Windows\Temp\codecraftai-secedit.sdb",
-        "/cfg", r"C:\Windows\Temp\codecraftai-secedit.cfg",
-        "/quiet",
-    )
-    runner.results[configure_argv] = _fail(
-        stderr="secedit: configuration failed",
-        exit_code=2,
-    )
+    # MYT-285 (D38): the cfg write and secedit /configure are one
+    # session script; have that session fail.
+    class _ConfigureFails:
+        calls = inner.calls
+
+        def run(self, args, **kwargs):
+            if "/configure /db $ccaiSdb /cfg $ccaiCfg" in args[-1]:
+                inner.calls.append(
+                    {"args": list(args), "elevated": kwargs.get("elevated")},
+                )
+                rtnval = _fail(
+                    stderr="secedit: configuration failed",
+                    exit_code=2,
+                )
+                return rtnval
+            rtnval = inner.run(args, **kwargs)
+            return rtnval
+
+    runner = _ConfigureFails()
     manager = _build_manager(runner=runner)
 
     new_config = WindowsAuthConfig(
@@ -662,4 +664,114 @@ def test_query_error_raised_for_unexpected_failure():
     except WindowsAuthenticationQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def _minimum_length_config(*, value: str) -> WindowsAuthConfig:
+    """
+        Build a one-entry [System Access] change.
+    """
+    rtnval = WindowsAuthConfig(
+        subsystem="System Access",
+        entries=[
+            WindowsAuthEntry(
+                policy_key="MinimumPasswordLength",
+                policy_value=value,
+                section="System Access",
+            ),
+        ],
+    )
+    return rtnval
+
+
+def test_set_auth_config_stages_policy_file_fresh_with_restricted_acl():
+    """
+        MYT-285 (D38): the policy file that an elevated secedit
+        consumes, and its database, live in a per-run directory that
+        is created fresh, restricted to Administrators / SYSTEM (and
+        the account running the script) by SID, checked to be still
+        empty, and deleted afterwards.  Nothing uses a fixed path
+        under C:\\Windows\\Temp.
+    """
+    runner = _build_default_runner()
+    manager = _build_manager(runner=runner)
+    result = manager.set_auth_config(
+        subsystem=WINDOWS_AUTH_LOGON,
+        config=_minimum_length_config(value="20"),
+    )
+    testbase.assert_equal(result.status, WindowsAuthActionStatus.SUCCESS)
+
+    configure_calls = [
+        call for call in runner.calls if _is_configure_call(call)
+    ]
+    testbase.assert_equal(len(configure_calls), 1)
+    testbase.assert_true(configure_calls[0]["elevated"])
+    script = configure_calls[0]["args"][-1]
+    for call in runner.calls:
+        testbase.assert_true("codecraftai-secedit.cfg" not in call["args"][-1])
+        testbase.assert_true("codecraftai-secedit.sdb" not in call["args"][-1])
+
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    dir_at = script.find(
+        "$ccaiDir = Join-Path $env:SystemRoot "
+        "('Temp\\codecraftai-secedit-' + [guid]::NewGuid().ToString('N'))",
+    )
+    create_at = script.find(
+        "New-Item -ItemType Directory -Path $ccaiDir | Out-Null",
+    )
+    acl_at = script.find(
+        "icacls.exe $ccaiDir /inheritance:r "
+        "/grant:r '*S-1-5-32-544:(OI)(CI)F' "
+        "/grant:r '*S-1-5-18:(OI)(CI)F'",
+    )
+    empty_at = script.find(
+        "elseif (@(Get-ChildItem -LiteralPath $ccaiDir -Force)"
+        ".Count -ne 0) { $ccaiRc = 5 }",
+    )
+    write_at = script.find("Set-Content -LiteralPath $ccaiCfg -Value @'")
+    configure_at = script.find(
+        "& 'secedit.exe' /configure /db $ccaiSdb /cfg $ccaiCfg /quiet",
+    )
+    cleanup_at = script.find(
+        "} finally { Remove-Item -LiteralPath $ccaiDir -Recurse -Force",
+    )
+    testbase.assert_true(
+        0 <= dir_at < create_at < acl_at < empty_at < write_at
+        < configure_at < cleanup_at,
+    )
+    testbase.assert_true("-Force" not in script[create_at:acl_at])
+    testbase.assert_true(script.endswith("exit $ccaiRc"))
+    testbase.assert_true("MinimumPasswordLength = 20" in script)
+
+    # The export probe and the read verbs use a private directory too.
+    export_script = _expected_export_argv()[-1]
+    testbase.assert_true("New-Item -ItemType Directory -Path $ccaiDir" in export_script)
+    testbase.assert_true("& 'secedit.exe' /export /cfg $ccaiCfg /quiet" in export_script)
+    testbase.assert_true("Remove-Item -LiteralPath $ccaiDir -Recurse" in export_script)
+    return
+
+
+def test_set_auth_config_rejects_here_string_terminator():
+    """
+        MYT-285: the INF is carried in a single-quoted here-string,
+        which ends at a line starting with ``'@``.  A value that
+        smuggles such a line is refused and nothing is written or
+        configured.
+    """
+    runner = _build_default_runner()
+    manager = _build_manager(runner=runner)
+    result = manager.set_auth_config(
+        subsystem=WINDOWS_AUTH_LOGON,
+        config=_minimum_length_config(
+            value="20\r\n'@; Remove-Item C:\\ -Recurse #",
+        ),
+    )
+    testbase.assert_equal(result.status, WindowsAuthActionStatus.FAILED)
+    for call in runner.calls:
+        testbase.assert_true("Set-Content" not in call["args"][-1])
+        testbase.assert_true("/configure" not in call["args"][-1])
     return

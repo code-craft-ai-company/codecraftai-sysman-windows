@@ -615,9 +615,9 @@ def test_resolve_group_parses_get_adgroup_output():
 def test_password_redacted_in_recorded_command():
     """
         The recorded ``command`` field after ``join_realm`` MUST NOT
-        contain the plaintext password — every embedded
-        ``ConvertTo-SecureString -AsPlainText -Force '<pw>'`` is
-        sanitised to carry ``'<redacted>'`` instead.
+        contain the plaintext password, and (MYT-250, D38) neither does
+        the argv handed to the runner: the password travels on stdin
+        and is read with ``[Console]::In.ReadLine()``.
     """
     runner = _MockCommandRunner()
     _seed_runner_by_substring(
@@ -645,12 +645,14 @@ def test_password_redacted_in_recorded_command():
     testbase.assert_true(result.command is not None)
     last_token = result.command[-1]
     testbase.assert_true("topsecret-password-value" not in last_token)
-    testbase.assert_true("<redacted>" in last_token)
-    # The runner DID receive the plaintext password on argv.
+    # The runner did NOT receive the plaintext password on argv; it
+    # arrives on stdin.
     add_calls = _find_calls_containing(runner, needle="Add-Computer")
     testbase.assert_equal(len(add_calls), 1)
     runner_script = add_calls[0]["args"][-1]
-    testbase.assert_true("topsecret-password-value" in runner_script)
+    testbase.assert_true("topsecret-password-value" not in runner_script)
+    testbase.assert_true("([Console]::In.ReadLine())" in runner_script)
+    testbase.assert_equal(add_calls[0]["stdin"], "topsecret-password-value")
     return
 
 
@@ -682,7 +684,10 @@ def test_password_redacted_for_leave_realm():
 
     last_token = result.command[-1]
     testbase.assert_true("leave-pw" not in last_token)
-    testbase.assert_true("<redacted>" in last_token)
+    remove_calls = _find_calls_containing(runner, needle="Remove-Computer")
+    testbase.assert_equal(len(remove_calls), 1)
+    testbase.assert_true("leave-pw" not in remove_calls[0]["args"][-1])
+    testbase.assert_equal(remove_calls[0]["stdin"], "leave-pw")
     return
 
 

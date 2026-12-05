@@ -24,8 +24,20 @@
         display-name prefix so that the manager can round-trip queries
         and idempotency probes:
 
-            * ``codecraftai-svc-<service>`` for service-shape rules.
-            * ``codecraftai-port-<port>-<protocol>`` for port-shape rules.
+            * ``codecraftai-svc-<service>-<zone>`` for service-shape
+              rules.
+            * ``codecraftai-port-<port>-<protocol>-<zone>`` for
+              port-shape rules.
+
+        The zone is part of the name (MYT-492, D38) so the same
+        service / port can be opened in several profiles and removed
+        from one without touching the others.  Rules created by earlier
+        versions (``codecraftai-svc-<service>``,
+        ``codecraftai-port-<port>-<protocol>``, no zone) still match:
+        the existence probe looks up both names and a legacy-named rule
+        counts for a zone when its ``Profile`` covers that zone
+        (``add_*`` then SKIPs; ``remove_*`` removes it when its
+        ``Profile`` contains the zone).
             * Rich rules carry the caller's ``-DisplayName``
               verbatim; ``add_rich_rule`` rejects rules without an
               explicit ``-DisplayName`` clause to preserve
@@ -64,6 +76,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -245,7 +258,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped text.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -300,28 +313,65 @@ def _validate_protocol(*, protocol: str) -> bool:
     return rtnval
 
 
-def _service_display_name(*, service: str) -> str:
+def _service_display_name(*, service: str, zone: Optional[str] = None) -> str:
     """
         Compose the deterministic display name for a service rule.
 
         :param service: Service token.
+        :param zone: The zone (profile) the rule is for (MYT-492);
+                     ``None`` gives the legacy, zone-less name of rules
+                     created by earlier versions.
 
-        :returns: ``codecraftai-svc-<service>``.
+        :returns: ``codecraftai-svc-<service>-<zone>`` (or
+                  ``codecraftai-svc-<service>`` when ``zone`` is
+                  ``None``).
     """
     rtnval = "{}{}".format(_SVC_PREFIX, service)
+    if zone is not None:
+        rtnval = "{}-{}".format(rtnval, zone)
     return rtnval
 
 
-def _port_display_name(*, port: int, protocol: str) -> str:
+def _port_display_name(
+    *,
+    port: int,
+    protocol: str,
+    zone: Optional[str] = None,
+) -> str:
     """
         Compose the deterministic display name for a port rule.
 
         :param port: Port number.
         :param protocol: ``"tcp"`` or ``"udp"``.
+        :param zone: The zone (profile) the rule is for (MYT-492);
+                     ``None`` gives the legacy, zone-less name.
 
-        :returns: ``codecraftai-port-<port>-<protocol>``.
+        :returns: ``codecraftai-port-<port>-<protocol>-<zone>`` (or
+                  ``codecraftai-port-<port>-<protocol>`` when ``zone``
+                  is ``None``).
     """
     rtnval = "{}{}-{}".format(_PORT_PREFIX, int(port), protocol.lower())
+    if zone is not None:
+        rtnval = "{}-{}".format(rtnval, zone)
+    return rtnval
+
+
+def _strip_zone_suffix(*, tail: str) -> str:
+    """
+        Remove a trailing ``-<zone>`` (one of the valid zones) from a
+        service / port name tail, so ``query_zone`` reports ``ssh`` /
+        ``8080-tcp`` for both new and legacy rule names.
+
+        :param tail: The name after the sentinel prefix.
+
+        :returns: The tail without the zone suffix.
+    """
+    for zone in _VALID_ZONES:
+        suffix = "-{}".format(zone)
+        if tail.endswith(suffix) and len(tail) > len(suffix):
+            rtnval = tail[:-len(suffix)]
+            return rtnval
+    rtnval = tail
     return rtnval
 
 
@@ -436,14 +486,14 @@ def _classify_rule(
         :param rich_rules: Output rich-rules list.
     """
     if display_name.startswith(_SVC_PREFIX):
-        tail = display_name[len(_SVC_PREFIX):]
-        if len(tail) > 0:
+        tail = _strip_zone_suffix(tail=display_name[len(_SVC_PREFIX):])
+        if len(tail) > 0 and tail not in services:
             services.append(tail)
         return
 
     if display_name.startswith(_PORT_PREFIX):
-        tail = display_name[len(_PORT_PREFIX):]
-        if len(tail) > 0:
+        tail = _strip_zone_suffix(tail=display_name[len(_PORT_PREFIX):])
+        if len(tail) > 0 and tail not in ports:
             ports.append(tail)
         return
 
@@ -511,7 +561,8 @@ class WindowsFirewallManager(BaseFeatureManager):
         port_proto = services_table[service]
         port = port_proto[0]
         protocol = port_proto[1]
-        display_name = _service_display_name(service=service)
+        display_name = _service_display_name(service=service, zone=zone)
+        legacy_name = _service_display_name(service=service)
 
         script = self._render_new_netfirewallrule(
             display_name=display_name,
@@ -530,7 +581,13 @@ class WindowsFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        if self._rule_exists(display_name=display_name):
+        existing = self._existing_rule_names(
+            display_name=display_name,
+            legacy_name=legacy_name,
+            zone=zone,
+            for_remove=False,
+        )
+        if len(existing) > 0:
             skipped = self._build_result(
                 status=WindowsFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -561,9 +618,10 @@ class WindowsFirewallManager(BaseFeatureManager):
             exists, returns ``SKIPPED``.  Honours dry-run.
 
             :param service: The service token.
-            :param zone: The zone targeted (echoed onto the result;
-                         the actual cmdlet matches by display name
-                         only).
+            :param zone: The zone whose rule is removed: the rule named
+                         ``codecraftai-svc-<service>-<zone>``, and a
+                         legacy ``codecraftai-svc-<service>`` rule whose
+                         ``Profile`` contains ``zone`` (MYT-492).
 
             :returns: The :class:`WindowsFirewallActionResult`.
         """
@@ -573,9 +631,10 @@ class WindowsFirewallManager(BaseFeatureManager):
         if zone_failure is not None:
             return zone_failure
 
-        display_name = _service_display_name(service=service)
+        display_name = _service_display_name(service=service, zone=zone)
+        legacy_name = _service_display_name(service=service)
         script = self._render_remove_netfirewallrule(
-            display_name=display_name,
+            display_names=[display_name],
         )
         command = self._build_powershell_argv(script=script)
 
@@ -588,7 +647,13 @@ class WindowsFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        if not self._rule_exists(display_name=display_name):
+        existing = self._existing_rule_names(
+            display_name=display_name,
+            legacy_name=legacy_name,
+            zone=zone,
+            for_remove=True,
+        )
+        if len(existing) == 0:
             skipped = self._build_result(
                 status=WindowsFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -597,6 +662,11 @@ class WindowsFirewallManager(BaseFeatureManager):
                 message="rule does not exist",
             )
             return skipped
+        command = self._build_powershell_argv(
+            script=self._render_remove_netfirewallrule(
+                display_names=existing,
+            ),
+        )
 
         rtnval = self._dispatch(
             command=command,
@@ -644,6 +714,9 @@ class WindowsFirewallManager(BaseFeatureManager):
 
         normalised_protocol = protocol.lower()
         display_name = _port_display_name(
+            port=port, protocol=normalised_protocol, zone=zone,
+        )
+        legacy_name = _port_display_name(
             port=port, protocol=normalised_protocol,
         )
         script = self._render_new_netfirewallrule(
@@ -663,7 +736,13 @@ class WindowsFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        if self._rule_exists(display_name=display_name):
+        existing = self._existing_rule_names(
+            display_name=display_name,
+            legacy_name=legacy_name,
+            zone=zone,
+            for_remove=False,
+        )
+        if len(existing) > 0:
             skipped = self._build_result(
                 status=WindowsFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -693,7 +772,9 @@ class WindowsFirewallManager(BaseFeatureManager):
 
             :param port: TCP/UDP port number.
             :param protocol: ``"tcp"`` or ``"udp"``.
-            :param zone: The zone targeted (echoed onto the result).
+            :param zone: The zone whose rule is removed (new-style
+                         name, or a legacy-named rule whose
+                         ``Profile`` contains the zone; MYT-492).
 
             :returns: The :class:`WindowsFirewallActionResult`.
         """
@@ -715,10 +796,13 @@ class WindowsFirewallManager(BaseFeatureManager):
 
         normalised_protocol = protocol.lower()
         display_name = _port_display_name(
+            port=port, protocol=normalised_protocol, zone=zone,
+        )
+        legacy_name = _port_display_name(
             port=port, protocol=normalised_protocol,
         )
         script = self._render_remove_netfirewallrule(
-            display_name=display_name,
+            display_names=[display_name],
         )
         command = self._build_powershell_argv(script=script)
 
@@ -731,7 +815,13 @@ class WindowsFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        if not self._rule_exists(display_name=display_name):
+        existing = self._existing_rule_names(
+            display_name=display_name,
+            legacy_name=legacy_name,
+            zone=zone,
+            for_remove=True,
+        )
+        if len(existing) == 0:
             skipped = self._build_result(
                 status=WindowsFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -740,6 +830,11 @@ class WindowsFirewallManager(BaseFeatureManager):
                 message="rule does not exist",
             )
             return skipped
+        command = self._build_powershell_argv(
+            script=self._render_remove_netfirewallrule(
+                display_names=existing,
+            ),
+        )
 
         rtnval = self._dispatch(
             command=command,
@@ -863,7 +958,7 @@ class WindowsFirewallManager(BaseFeatureManager):
             return failed
 
         script = self._render_remove_netfirewallrule(
-            display_name=display_name,
+            display_names=[display_name],
         )
         command = self._build_powershell_argv(script=script)
 
@@ -1274,19 +1369,93 @@ class WindowsFirewallManager(BaseFeatureManager):
     def _render_remove_netfirewallrule(
         self,
         *,
-        display_name: str,
+        display_names: list,
     ) -> str:
         """
-            Render the ``Remove-NetFirewallRule`` scriptblock.
+            Render the ``Remove-NetFirewallRule`` scriptblock
+            (``-DisplayName`` takes a ``String[]``).
 
-            :param display_name: Display name to match.
+            :param display_names: Display names to remove.
 
             :returns: The PowerShell scriptblock.
         """
-        escaped = _ps_escape_single_quoted(value=display_name)
-        rtnval = (
-            "Remove-NetFirewallRule -DisplayName '{}'"
-        ).format(escaped)
+        quoted = ", ".join(
+            "'{}'".format(_ps_escape_single_quoted(value=name))
+            for name in display_names
+        )
+        rtnval = "Remove-NetFirewallRule -DisplayName {}".format(quoted)
+        return rtnval
+
+    def _existing_rule_names(
+        self,
+        *,
+        display_name: str,
+        legacy_name: str,
+        zone: str,
+        for_remove: bool,
+    ) -> list:
+        """
+            Return the display names of the existing rules that stand
+            for ``zone`` (MYT-492, D38).
+
+            Runs ``Get-NetFirewallRule -DisplayName '<new>',
+            '<legacy>'`` (``-DisplayName`` takes a ``String[]``) with
+            each rule's ``Profile`` rendered as text.  The zone-named
+            rule always counts.  A legacy-named rule (created by an
+            earlier version, without the zone in its name) counts when
+            its ``Profile`` covers ``zone``: for an add, when it
+            contains ``zone`` or ``Any``; for a remove, only when it
+            contains ``zone`` itself (so removing one zone never
+            deletes an ``Any`` rule).  A legacy rule whose ``Profile``
+            cannot be read counts (it was matched by name before).
+            Reads do not elevate.
+
+            :param display_name: The zone-named display name.
+            :param legacy_name: The legacy (zone-less) display name.
+            :param zone: The zone.
+            :param for_remove: True for the remove verbs.
+
+            :returns: The matching display names (zone-named first).
+        """
+        script = (
+            "$ccaiRules = @(Get-NetFirewallRule -DisplayName '{new}', "
+            "'{legacy}' -ErrorAction SilentlyContinue); "
+            "$ccaiRules | Select-Object DisplayName, "
+            "@{{Name='Profile';Expression={{$_.Profile.ToString()}}}} "
+            "| ConvertTo-Json -Compress -Depth 5; "
+            "exit 0"
+        ).format(
+            new=_ps_escape_single_quoted(value=display_name),
+            legacy=_ps_escape_single_quoted(value=legacy_name),
+        )
+        command = self._build_powershell_argv(script=script)
+        run_result = self._runner.run(list(command), elevated=False)
+        rtnval: list = []
+        if run_result.exit_code != 0:
+            return rtnval
+        records = self._parse_rules_json(text=run_result.stdout or "")
+        found_new = False
+        found_legacy = False
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            name = str(record.get("DisplayName") or "")
+            if name == display_name:
+                found_new = True
+                continue
+            if name != legacy_name:
+                continue
+            zones = _profile_field_to_zones(raw_value=record.get("Profile"))
+            if len(zones) == 0:
+                found_legacy = True
+            elif zone in zones:
+                found_legacy = True
+            elif for_remove is False and "Any" in zones:
+                found_legacy = True
+        if found_new is True:
+            rtnval.append(display_name)
+        if found_legacy is True:
+            rtnval.append(legacy_name)
         return rtnval
 
     def _rule_exists(self, *, display_name: str) -> bool:

@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.bootloadermanagement import (
     WindowsBootEntrySpec,
     WindowsBootloaderActionStatus,
@@ -550,3 +552,33 @@ def test_failed_command_surfaces_stderr():
         "could not be opened" in (result.stderr or ""),
         True,
     )
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsBootloaderManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsBootloaderManagerConfig))
+    testbase.assert_equal(manager._config, WindowsBootloaderManagerConfig())
+
+    widened = WindowsBootloaderManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsBootloaderManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsBootloaderManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsBootloaderManagerConfig(elevated=True)
+    kept = WindowsBootloaderManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
+    return

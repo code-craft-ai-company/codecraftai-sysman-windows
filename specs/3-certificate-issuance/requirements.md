@@ -84,10 +84,12 @@ existing certificate by alias.
 
 1. WHEN the coordinator calls `renew_certificate(alias)` THE SYSTEM
    SHALL look up the existing certificate via
-   `Get-ChildItem '<store>' \| Where-Object Subject -like
-   '*CN=<alias>*'` and, when found, dispatch
+   `Get-ChildItem '<store>' \| Where-Object { $_.FriendlyName -eq
+   '<alias>' } \| Sort-Object NotAfter -Descending \| Select-Object
+   -First 1` (the alias is stored in `FriendlyName`, exact match;
+   MYT-196, D38) and, when found, dispatch
    `New-SelfSignedCertificate -CloneCert $cert
-   -CertStoreLocation '<store>'`.
+   -CertStoreLocation '<store>' -FriendlyName '<alias>'`.
 2. WHEN the existing certificate's remaining validity is greater
    than `config.renew_threshold_days` THE SYSTEM SHALL return
    `status=SKIPPED`.
@@ -129,7 +131,8 @@ structured metadata for a single certificate by alias.
 
 1. WHEN the coordinator calls `get_certificate(alias)` THE SYSTEM
    SHALL invoke `Get-ChildItem '<store>' -Recurse \|
-   Where-Object Subject -like '*<alias>*' \|
+   Where-Object { $_.FriendlyName -eq '<alias>' } \| Sort-Object
+   NotAfter -Descending \| Select-Object -First 1 \|
    Select-Object Thumbprint,Subject,Issuer,NotBefore,NotAfter,
    SerialNumber,DnsNameList,SignatureAlgorithm,
    PublicKey \| ConvertTo-Json -Compress -Depth 5`.

@@ -201,8 +201,8 @@ flag.
 | Reload | `Restart-Service -Name <name> -Force` (alias) |
 | Enable | `Set-Service -Name <name> -StartupType Automatic` |
 | Disable | `Set-Service -Name <name> -StartupType Disabled` |
-| Mask | `Set-Service -Name <name> -StartupType Disabled` (alias) |
-| Unmask | `Set-Service -Name <name> -StartupType Automatic` (alias) |
+| Mask | record the start type under `HKLM:\SOFTWARE\CodeCraftAI\SysMan\MaskedServices`, then `Set-Service -Name <name> -StartupType Disabled` (MYT-810) |
+| Unmask | `Set-Service -Name <name> -StartupType <recorded Automatic/Manual, else Manual>`, then delete the record (MYT-810) |
 
 All write commands are wrapped in
 `["powershell.exe", "-NoProfile", "-Command", "<cmdlet invocation>"]`.  System-scope
@@ -390,16 +390,17 @@ dry-run).
 ### Property 12: Mask Alias
 
 *For any* `mask_service` whose guard does not skip, the runner is invoked with
-`Set-Service -Name <name> -StartupType Disabled` and the result's `message`
-contains `"aliased to disable"`.
+one script that records the current start type in the registry and then runs
+`Set-Service -Name <name> -StartupType Disabled` (MYT-810, D38).
 
 **Validates: Requirements 7.1**
 
 ### Property 13: Unmask Alias
 
 *For any* `unmask_service` whose guard does not skip, the runner is invoked with
-`Set-Service -Name <name> -StartupType Automatic` and the result's `message`
-contains `"aliased to enable"`.
+one script that sets the start type recorded at mask time when it is
+`Automatic` or `Manual` (else `Manual`) and deletes the record (MYT-810, D38);
+it never sets a blanket `Automatic`.
 
 **Validates: Requirements 8.1**
 

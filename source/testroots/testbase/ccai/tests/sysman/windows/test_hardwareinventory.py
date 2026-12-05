@@ -552,3 +552,82 @@ def test_reads_never_elevate():
 
     testbase.assert_equal(len(elevated_calls), 0)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+_PARTITION_SCRIPT = (
+    "Get-Partition | Select-Object DiskNumber,DriveLetter {}".format(_J)
+)
+
+
+def _two_disk_runner() -> _MockCommandRunner:
+    """
+        Build a runner with two disks and three lettered volumes
+        (C: and E: on the disks, D: an optical drive).
+    """
+    disk_payload = json.dumps([
+        {"Number": 0, "FriendlyName": "Disk Zero", "Size": 1000},
+        {"Number": 1, "FriendlyName": "Disk One", "Size": 2000},
+    ])
+    volume_payload = json.dumps([
+        {"DriveLetter": "C", "FileSystemType": "NTFS"},
+        {"DriveLetter": "D", "FileSystemType": "CDFS"},
+        {"DriveLetter": "E", "FileSystemType": "ReFS"},
+    ])
+    runner = _MockCommandRunner()
+    runner.results[_argv("Get-Disk {}".format(_J))] = _ok(stdout=disk_payload)
+    runner.results[_argv("Get-Volume {}".format(_J))] = _ok(
+        stdout=volume_payload,
+    )
+    return runner
+
+
+def test_list_storage_devices_joins_through_partitions():
+    """
+        MYT-493: a disk gets the drive letter of ITS partition
+        (Get-Partition: DiskNumber -> DriveLetter), not the i-th drive
+        letter in alphabetical order.  The second disk holds E:, not
+        the optical drive's D:.
+    """
+    runner = _two_disk_runner()
+    partition_payload = json.dumps([
+        {"DiskNumber": 0, "DriveLetter": "\u0000"},
+        {"DiskNumber": 0, "DriveLetter": "C"},
+        {"DiskNumber": 1, "DriveLetter": "E"},
+    ])
+    runner.results[_argv(_PARTITION_SCRIPT)] = _ok(stdout=partition_payload)
+
+    manager = WindowsHardwareInventoryManager(
+        runner, WindowsHardwareInventoryManagerConfig(),
+    )
+    devices = manager.list_storage_devices()
+
+    testbase.assert_equal(len(devices), 2)
+    testbase.assert_equal(devices[0].mountpoint, "C:\\")
+    testbase.assert_equal(devices[0].filesystem, "NTFS")
+    testbase.assert_equal(devices[1].mountpoint, "E:\\")
+    testbase.assert_equal(devices[1].filesystem, "ReFS")
+    for call in runner.calls:
+        testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_list_storage_devices_without_partition_data_does_not_guess():
+    """
+        MYT-493: when the Get-Partition probe fails and there is more
+        than one disk / volume, no mount point is reported rather than
+        a positional guess.
+    """
+    runner = _two_disk_runner()
+    manager = WindowsHardwareInventoryManager(
+        runner, WindowsHardwareInventoryManagerConfig(),
+    )
+    devices = manager.list_storage_devices()
+
+    testbase.assert_equal(len(devices), 2)
+    testbase.assert_equal(devices[0].mountpoint, None)
+    testbase.assert_equal(devices[1].mountpoint, None)
+    return

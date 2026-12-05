@@ -17,11 +17,12 @@
     +=============================+===================================+
     | ``get_auth_config``         | ``secedit /export /cfg <tmp.cfg>``|
     |                             | + ``Get-Content <tmp.cfg>`` +     |
-    |                             | parse                             |
+    |                             | parse (one script, private dir)   |
     +-----------------------------+-----------------------------------+
     | ``set_auth_config``         | ``Set-Content <tmp.cfg>`` +       |
     |                             | ``secedit /configure /db          |
     |                             | <tmp.sdb> /cfg <tmp.cfg>``        |
+    |                             | (one script, private dir)         |
     +-----------------------------+-----------------------------------+
     | ``list_auth_methods``       | ``Get-ItemProperty                |
     |                             | 'HKLM:\\...\\Lsa' -Name           |
@@ -56,16 +57,26 @@
         (``get_auth_config``, ``list_auth_methods``,
         ``validate_auth_config``) never elevate.
 
-    File I/O policy:
-        ``secedit`` writes to a temp ``.cfg`` file under
-        ``C:\\Windows\\Temp\\`` (overridable via
-        :class:`WindowsAuthenticationManagerConfig`).  Every read /
-        write goes through the runner; no direct filesystem access
-        occurs in this module.
+    File I/O policy (MYT-285, D38):
+        Every ``secedit`` round-trip runs in ONE PowerShell script
+        that creates a fresh per-run directory
+        ``%SystemRoot%\\Temp\\codecraftai-secedit-<guid>`` (``New-Item``
+        without ``-Force``, so it fails if the name exists), replaces
+        its ACL with ``icacls /inheritance:r /grant:r`` for
+        Administrators (``*S-1-5-32-544``), SYSTEM (``*S-1-5-18``)
+        and the account running the script (an administrator for the
+        elevated writes; the caller itself for the unelevated reads),
+        refuses to continue unless the directory is still empty, keeps
+        the ``.cfg`` and the ``.sdb`` inside it and deletes the
+        directory in a ``finally`` block.  No file at a fixed,
+        user-creatable path is read, written or left behind.  Every
+        read / write goes through the runner; no direct filesystem
+        access occurs in this module.
 """
 
 import json
 import os
+import re
 
 from dataclasses import dataclass, field
 from typing import Optional
@@ -75,6 +86,10 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+from ccai.sysman.windows.powershellescaping import (
+    PS_SINGLE_QUOTE_CHARACTERS,
+    ps_escape_single_quoted,
 )
 
 
@@ -92,8 +107,25 @@ _DEFAULT_SECEDIT = "secedit.exe"
 _DEFAULT_LSA_PATH = r"HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
 _AUTH_PACKAGES_VALUE_NAME = "Authentication Packages"
 
-_DEFAULT_TEMP_CFG_PATH = r"C:\Windows\Temp\codecraftai-secedit.cfg"
-_DEFAULT_TEMP_SDB_PATH = r"C:\Windows\Temp\codecraftai-secedit.sdb"
+# Prefix of the per-run private directory (MYT-285) created under
+# ``%SystemRoot%\Temp``; a fresh GUID is appended on the host.
+_SECEDIT_RUN_DIR_PREFIX = "codecraftai-secedit-"
+
+# A single-quoted PowerShell here-string ends at the first line that
+# STARTS with a single-quote character followed by ``@``.  Nothing can
+# be escaped inside one, so content with such a line cannot be carried.
+_HERE_STRING_TERMINATOR_PATTERN = re.compile(
+    "(?:^|[\r\n])[{}]@".format(PS_SINGLE_QUOTE_CHARACTERS),
+)
+
+# Well-known SIDs (independent of the display language).
+_SID_BUILTIN_ADMINISTRATORS = "S-1-5-32-544"
+_SID_LOCAL_SYSTEM = "S-1-5-18"
+
+# Exit code of a secedit session script when the ACL of the freshly
+# created per-run directory could not be restricted, or something
+# appeared in it before the ACL was in place.
+_EXIT_STAGING_ACL_FAILED = 5
 
 _AUTH_KIND_LOGON = "LOGON"
 _AUTH_KIND_NETWORK = "NETWORK"
@@ -191,12 +223,13 @@ class WindowsAuthenticationManagerConfig(FeatureConfig):
         :param lsa_path: PSDrive form of the LSA registry path.
                          Default
                          ``HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa``.
-        :param temp_cfg_path: Absolute path used for the secedit
-                              ``.cfg`` round-trip.  Default
-                              ``C:\\Windows\\Temp\\codecraftai-secedit.cfg``.
-        :param temp_sdb_path: Absolute path used for the secedit
-                              ``.sdb`` working database.  Default
-                              ``C:\\Windows\\Temp\\codecraftai-secedit.sdb``.
+        :param temp_cfg_path: Deprecated and ignored (MYT-285): the
+                              ``.cfg`` now lives in a per-run
+                              private directory that is deleted
+                              after use.  Still accepted for
+                              compatibility.
+        :param temp_sdb_path: Deprecated and ignored (MYT-285), as
+                              ``temp_cfg_path``.
         :param well_known_packages: List of LSA authentication-
                                     package names that
                                     :meth:`WindowsAuthenticationManager.list_auth_methods`
@@ -207,8 +240,8 @@ class WindowsAuthenticationManagerConfig(FeatureConfig):
     powershell_executable: str = _DEFAULT_POWERSHELL
     secedit_executable: str = _DEFAULT_SECEDIT
     lsa_path: str = _DEFAULT_LSA_PATH
-    temp_cfg_path: str = _DEFAULT_TEMP_CFG_PATH
-    temp_sdb_path: str = _DEFAULT_TEMP_SDB_PATH
+    temp_cfg_path: Optional[str] = None
+    temp_sdb_path: Optional[str] = None
     well_known_packages: list = field(
         default_factory=_default_well_known_packages,
     )
@@ -478,55 +511,39 @@ class WindowsAuthenticationManager(BaseFeatureManager):
         """
         section_name = self._resolve_subsystem(subsystem=subsystem)
 
-        cfg = self._typed_config()
-        export_command = self._build_secedit_export_command()
-        export_result = self._runner.run(
-            list(export_command), elevated=False,
-        )
-        if export_result.exit_code != 0:
-            raise WindowsAuthenticationQueryError(
-                command=export_command,
-                exit_code=export_result.exit_code,
-                stderr=export_result.stderr or "",
-            )
-
-        read_command = self._build_get_content_argv(
-            path=cfg.temp_cfg_path,
-        )
-        read_result = self._runner.run(
-            list(read_command), elevated=False,
-        )
-        if read_result.exit_code != 0:
-            raise WindowsAuthenticationQueryError(
-                command=read_command,
-                exit_code=read_result.exit_code,
-                stderr=read_result.stderr or "",
-            )
-
-        validate_command = [
-            cfg.secedit_executable, "/validate", cfg.temp_cfg_path,
-        ]
-        validate_result = self._runner.run(
-            list(validate_command), elevated=False,
-        )
+        exported_text = self._run_secedit_export_text()
 
         errors: list = []
         warnings: list = []
-        if validate_result.exit_code != 0:
+        if _HERE_STRING_TERMINATOR_PATTERN.search(exported_text) is not None:
             errors.append(
-                "secedit /validate exit_code={}".format(
-                    validate_result.exit_code,
-                ),
+                "exported policy has a line that starts with a quote "
+                "character followed by '@'; not re-staged for "
+                "secedit /validate",
             )
+        else:
+            validate_command = self._build_secedit_staged_command(
+                content=exported_text,
+                secedit_arguments="/validate $ccaiCfg",
+            )
+            validate_result = self._runner.run(
+                list(validate_command), elevated=False,
+            )
+            if validate_result.exit_code != 0:
+                errors.append(
+                    "secedit /validate exit_code={}".format(
+                        validate_result.exit_code,
+                    ),
+                )
 
         parser_errors, parser_warnings = _walk_inf_for_validation(
-            text=read_result.stdout,
+            text=exported_text,
         )
         errors.extend(parser_errors)
         warnings.extend(parser_warnings)
 
         # Section-presence warning specific to the requested subsystem.
-        all_entries = _parse_secedit_inf(text=read_result.stdout)
+        all_entries = _parse_secedit_inf(text=exported_text)
         present_sections = {entry.section for entry in all_entries}
         if section_name not in present_sections:
             warnings.append(
@@ -566,7 +583,6 @@ class WindowsAuthenticationManager(BaseFeatureManager):
             :returns: The :class:`WindowsAuthActionResult`.
         """
         section_name = self._resolve_subsystem(subsystem=subsystem)
-        cfg = self._typed_config()
 
         # Probe current state.
         current_entries = self._run_secedit_export()
@@ -581,12 +597,15 @@ class WindowsAuthenticationManager(BaseFeatureManager):
                 all_match = False
                 break
 
-        configure_command = [
-            cfg.secedit_executable, "/configure",
-            "/db", cfg.temp_sdb_path,
-            "/cfg", cfg.temp_cfg_path,
-            "/quiet",
-        ]
+        rendered_inf = _render_secedit_inf(
+            section_name=section_name,
+            entries=config.entries,
+            extra_sections=current_in_section,
+        )
+        configure_command = self._build_secedit_staged_command(
+            content=rendered_inf,
+            secedit_arguments="/configure /db $ccaiSdb /cfg $ccaiCfg /quiet",
+        )
 
         if all_match and len(config.entries) > 0:
             skipped = self._build_result(
@@ -598,11 +617,21 @@ class WindowsAuthenticationManager(BaseFeatureManager):
             )
             return skipped
 
-        rendered_inf = _render_secedit_inf(
-            section_name=section_name,
-            entries=config.entries,
-            extra_sections=current_in_section,
-        )
+        if _HERE_STRING_TERMINATOR_PATTERN.search(rendered_inf) is not None:
+            # The INF travels to the host inside a single-quoted
+            # here-string; a line that starts with ``'@`` would end the
+            # literal and the rest would run as PowerShell.
+            rejected = self._build_result(
+                status=WindowsAuthActionStatus.FAILED,
+                subsystem=section_name,
+                method=None,
+                command=configure_command,
+                message=(
+                    "policy entry rejected: a line of the rendered INF "
+                    "starts with a quote character followed by '@'"
+                ),
+            )
+            return rejected
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -612,21 +641,6 @@ class WindowsAuthenticationManager(BaseFeatureManager):
                 command=configure_command,
             )
             return dry
-
-        write_command = self._build_set_content_argv(
-            path=cfg.temp_cfg_path, content=rendered_inf,
-        )
-        write_result = self._runner.run(
-            list(write_command), elevated=self._config.elevated,
-        )
-        if write_result.exit_code != 0:
-            failed = self._wrap_runner_result(
-                run_result=write_result,
-                command=write_command,
-                subsystem=section_name,
-                method=None,
-            )
-            return failed
 
         configure_result = self._runner.run(
             list(configure_command), elevated=self._config.elevated,
@@ -859,62 +873,149 @@ class WindowsAuthenticationManager(BaseFeatureManager):
         ]
         return rtnval
 
-    def _build_secedit_export_command(self) -> list:
+    def _build_secedit_session_argv(self, *, body: list) -> list:
         """
-            Build the ``secedit /export`` argv.
+            Build the PowerShell argv for one ``secedit`` session in a
+            fresh per-run private directory (MYT-285, D38).
+
+            The script:
+
+            1. stops on the first error;
+            2. creates ``%SystemRoot%\\Temp\\codecraftai-secedit-<guid>``
+               with ``New-Item`` (no ``-Force``: an existing item of
+               that name is an error);
+            3. replaces the directory's ACL with
+               ``icacls /inheritance:r /grant:r`` for Administrators,
+               SYSTEM and the account running the script, by SID,
+               inherited by the files created inside;
+            4. refuses to continue (exit ``_EXIT_STAGING_ACL_FAILED``)
+               when ``icacls`` failed or anything appeared in the
+               directory before the ACL was in place;
+            5. defines ``$ccaiCfg`` / ``$ccaiSdb`` inside it and runs
+               ``body``, which sets ``$ccaiRc``;
+            6. deletes the directory in a ``finally`` block and exits
+               with ``$ccaiRc``.
+
+            :param body: PowerShell statements run inside the session.
 
             :returns: The argv list.
+        """
+        statements: list = [
+            "$ErrorActionPreference = 'Stop'",
+            "$ccaiRc = 0",
+            (
+                "$ccaiDir = Join-Path $env:SystemRoot "
+                "('Temp\\{prefix}' + [guid]::NewGuid().ToString('N'))"
+            ).format(prefix=_SECEDIT_RUN_DIR_PREFIX),
+            "New-Item -ItemType Directory -Path $ccaiDir | Out-Null",
+            (
+                "try {{ "
+                "$ccaiMe = [Security.Principal.WindowsIdentity]::"
+                "GetCurrent().User.Value; "
+                "icacls.exe $ccaiDir /inheritance:r "
+                "/grant:r '*{admins}:(OI)(CI)F' "
+                "/grant:r '*{system}:(OI)(CI)F' "
+                "/grant:r ('*' + $ccaiMe + ':(OI)(CI)F') | Out-Null; "
+                "if ($LASTEXITCODE -ne 0) {{ $ccaiRc = {acl_rc} }} "
+                "elseif (@(Get-ChildItem -LiteralPath $ccaiDir -Force)"
+                ".Count -ne 0) {{ $ccaiRc = {acl_rc} }} "
+                "else {{ "
+                "$ccaiCfg = Join-Path $ccaiDir 'policy.cfg'; "
+                "$ccaiSdb = Join-Path $ccaiDir 'policy.sdb'; "
+                "{body} }} "
+                "}} finally {{ "
+                "Remove-Item -LiteralPath $ccaiDir -Recurse -Force "
+                "-ErrorAction SilentlyContinue }}"
+            ).format(
+                admins=_SID_BUILTIN_ADMINISTRATORS,
+                system=_SID_LOCAL_SYSTEM,
+                acl_rc=_EXIT_STAGING_ACL_FAILED,
+                body="; ".join(body),
+            ),
+            "exit $ccaiRc",
+        ]
+        script = "; ".join(statements)
+        rtnval = self._build_powershell_argv(script=script)
+        return rtnval
+
+    def _secedit_call_statements(self, *, secedit_arguments: str) -> list:
+        """
+            Statements that run ``secedit <secedit_arguments>`` inside a
+            session, keep its exit code in ``$ccaiRc`` and copy its
+            stdout to stderr when it fails (secedit reports errors on
+            stdout).  stderr is not merged with ``2>&1``: under
+            ``$ErrorActionPreference = 'Stop'`` Windows PowerShell 5.1
+            turns redirected native stderr lines into terminating
+            errors.
+
+            :param secedit_arguments: The secedit arguments, PowerShell
+                                      syntax (``$ccaiCfg`` /
+                                      ``$ccaiSdb`` may be used).
+
+            :returns: The statements.
         """
         cfg = self._typed_config()
         rtnval = [
-            cfg.secedit_executable, "/export",
-            "/cfg", cfg.temp_cfg_path,
-            "/quiet",
+            "$ccaiOut = & '{exe}' {args}".format(
+                exe=ps_escape_single_quoted(value=cfg.secedit_executable),
+                args=secedit_arguments,
+            ),
+            "$ccaiRc = $LASTEXITCODE",
+            (
+                "if ($ccaiRc -ne 0) { "
+                "[Console]::Error.WriteLine(($ccaiOut | Out-String)) }"
+            ),
         ]
         return rtnval
 
-    def _build_get_content_argv(self, *, path: str) -> list:
+    def _build_secedit_export_command(self) -> list:
         """
-            Build the PowerShell argv for ``Get-Content -Path
-            <path> -Raw``.
-
-            :param path: The absolute path to read.
+            Build the argv of the session that runs ``secedit /export
+            /cfg <private cfg> /quiet`` and prints the exported INF
+            (``Get-Content -Raw``) on stdout.
 
             :returns: The argv list.
         """
-        script = "Get-Content -Path '{}' -Raw".format(path)
-        rtnval = self._build_powershell_argv(script=script)
+        body = self._secedit_call_statements(
+            secedit_arguments="/export /cfg $ccaiCfg /quiet",
+        )
+        body.append(
+            "if ($ccaiRc -eq 0) { Get-Content -LiteralPath $ccaiCfg -Raw }",
+        )
+        rtnval = self._build_secedit_session_argv(body=body)
         return rtnval
 
-    def _build_set_content_argv(
+    def _build_secedit_staged_command(
         self,
         *,
-        path: str,
         content: str,
+        secedit_arguments: str,
     ) -> list:
         """
-            Build the PowerShell argv for ``Set-Content -Path
-            <path> -Value <inline>``.
+            Build the argv of the session that writes ``content`` to the
+            private ``$ccaiCfg`` and then runs ``secedit
+            <secedit_arguments>`` (``/configure /db $ccaiSdb /cfg
+            $ccaiCfg /quiet`` or ``/validate $ccaiCfg``).
 
-            The ``<inline>`` form embeds the content as a
-            single-quoted PowerShell string with embedded single
-            quotes doubled.  Newlines are preserved by emitting
-            backtick-n escapes inside a double-quoted string instead
-            so PowerShell interprets them.
+            The content is written with ``Set-Content`` from a
+            single-quoted here-string, which carries it verbatim.  The
+            caller must not pass content with a line that starts with
+            ``'@`` (see ``_HERE_STRING_TERMINATOR_PATTERN``).  The
+            database is per run, so no stale template is merged.
 
-            :param path: The absolute path to write.
-            :param content: The content to write.
+            :param content: The INF text.
+            :param secedit_arguments: The secedit arguments.
 
             :returns: The argv list.
         """
-        escaped_path = path.replace("'", "''")
-        # Use Set-Content with a here-string to preserve content verbatim.
-        # PowerShell here-strings are robust against embedded quotes.
         here_doc = "@'\n{}\n'@".format(content)
-        script = (
-            "Set-Content -Path '{}' -Value {}"
-        ).format(escaped_path, here_doc)
-        rtnval = self._build_powershell_argv(script=script)
+        body = [
+            "Set-Content -LiteralPath $ccaiCfg -Value {}".format(here_doc),
+        ]
+        body.extend(
+            self._secedit_call_statements(secedit_arguments=secedit_arguments),
+        )
+        rtnval = self._build_secedit_session_argv(body=body)
         return rtnval
 
     def _build_get_itemproperty_lsa_argv(self) -> list:
@@ -929,9 +1030,9 @@ class WindowsAuthenticationManager(BaseFeatureManager):
             "Get-ItemProperty -Path '{}' -Name '{}' | "
             "Select-Object -ExpandProperty '{}' | ConvertTo-Json"
         ).format(
-            cfg.lsa_path,
-            _AUTH_PACKAGES_VALUE_NAME,
-            _AUTH_PACKAGES_VALUE_NAME,
+            ps_escape_single_quoted(value=cfg.lsa_path),
+            ps_escape_single_quoted(value=_AUTH_PACKAGES_VALUE_NAME),
+            ps_escape_single_quoted(value=_AUTH_PACKAGES_VALUE_NAME),
         )
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
@@ -955,25 +1056,23 @@ class WindowsAuthenticationManager(BaseFeatureManager):
             "Set-ItemProperty -Path '{}' -Name '{}' "
             "-Value @({}) -Type MultiString"
         ).format(
-            lsa_path,
-            _AUTH_PACKAGES_VALUE_NAME,
+            ps_escape_single_quoted(value=lsa_path),
+            ps_escape_single_quoted(value=_AUTH_PACKAGES_VALUE_NAME),
             multi_string,
         )
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
-    def _run_secedit_export(self) -> list:
+    def _run_secedit_export_text(self) -> str:
         """
-            Run ``secedit /export`` then ``Get-Content`` and parse
-            the INF body into a flat list of
-            :class:`WindowsAuthEntry`.
+            Run the ``secedit /export`` session (private per-run
+            directory, see :meth:`_build_secedit_session_argv`) and
+            return the exported INF text.
 
-            :returns: A ``list[WindowsAuthEntry]``.
+            :returns: The INF text.
             :raises WindowsAuthenticationQueryError:
-                When either command fails.
+                When the session fails.
         """
-        cfg = self._typed_config()
-
         export_command = self._build_secedit_export_command()
         export_result = self._runner.run(
             list(export_command), elevated=False,
@@ -984,21 +1083,20 @@ class WindowsAuthenticationManager(BaseFeatureManager):
                 exit_code=export_result.exit_code,
                 stderr=export_result.stderr or "",
             )
+        rtnval = export_result.stdout or ""
+        return rtnval
 
-        read_command = self._build_get_content_argv(
-            path=cfg.temp_cfg_path,
-        )
-        read_result = self._runner.run(
-            list(read_command), elevated=False,
-        )
-        if read_result.exit_code != 0:
-            raise WindowsAuthenticationQueryError(
-                command=read_command,
-                exit_code=read_result.exit_code,
-                stderr=read_result.stderr or "",
-            )
+    def _run_secedit_export(self) -> list:
+        """
+            Run the ``secedit /export`` session and parse the INF body
+            into a flat list of :class:`WindowsAuthEntry`.
 
-        rtnval = _parse_secedit_inf(text=read_result.stdout)
+            :returns: A ``list[WindowsAuthEntry]``.
+            :raises WindowsAuthenticationQueryError:
+                When the session fails.
+        """
+        exported_text = self._run_secedit_export_text()
+        rtnval = _parse_secedit_inf(text=exported_text)
         return rtnval
 
     def _run_get_lsa_packages(self) -> list:
@@ -1334,7 +1432,7 @@ def _format_multi_string_for_powershell(*, values: list) -> str:
     parts: list = []
     for raw_value in values:
         text_value = str(raw_value)
-        escaped = text_value.replace("'", "''")
+        escaped = ps_escape_single_quoted(value=text_value)
         parts.append("'{}'".format(escaped))
     rtnval = ",".join(parts)
     return rtnval

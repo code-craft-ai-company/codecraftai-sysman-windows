@@ -209,6 +209,32 @@ class WindowsPrecisionTimeManager(BaseFeatureManager):
     status_class = WindowsPrecisionTimeActionStatus
     feature_name = "precision-time-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsPrecisionTimeManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsPrecisionTimeManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsPrecisionTimeManagerConfig()
+        elif not isinstance(config, WindowsPrecisionTimeManagerConfig):
+            config = WindowsPrecisionTimeManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------

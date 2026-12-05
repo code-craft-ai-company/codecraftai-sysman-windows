@@ -78,6 +78,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -89,19 +90,57 @@ _PS_NOPROFILE = "-NoProfile"
 _PS_NONINTERACTIVE = "-NonInteractive"
 _PS_COMMAND = "-Command"
 
+# Well-known SIDs in icacls' numerical form (``*`` prefix), independent
+# of the display language (MYT-286, D38).
+_ICACLS_SID_USERS = "*S-1-5-32-545"
+_ICACLS_SID_SYSTEM = "*S-1-5-18"
+_ICACLS_SID_ADMINISTRATORS = "*S-1-5-32-544"
+
 # Partial mode-to-ACL mapping table.  Each entry maps a numeric mode to
-# an ordered list of ``icacls /grant`` argument strings.  ``%OWNER%``
-# is a placeholder substituted at dispatch time with the path's current
-# owner (resolved via ``Get-Acl``).  Modes not listed here cause
+# the ordered list of ``icacls /grant:r`` argument strings that make up
+# the WHOLE explicit DACL for that mode (MYT-286, D38): the owner,
+# BUILTIN\Users by SID where the mode grants "other" access, and
+# always SYSTEM and Administrators (full control, so services and
+# backup keep working).  ``%OWNER%`` is a placeholder substituted at
+# dispatch time with the path's current owner (resolved via
+# ``Get-Acl``).  Modes not listed here cause
 # :meth:`WindowsFilesystemManager.chmod` to return ``FAILED`` with a
 # descriptive ``message``.
 _MODE_TO_ICACLS_GRANTS: dict = {
-    0o600: ["%OWNER%:(R,W)"],
-    0o644: ["%OWNER%:(R,W)", "Users:(R)"],
-    0o700: ["%OWNER%:(F)"],
-    0o755: ["%OWNER%:(F)", "Users:(RX)"],
-    0o775: ["%OWNER%:(F)", "Users:(M)"],
-    0o777: ["%OWNER%:(F)", "Users:(F)"],
+    0o600: [
+        "%OWNER%:(R,W)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
+    0o644: [
+        "%OWNER%:(R,W)",
+        _ICACLS_SID_USERS + ":(R)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
+    0o700: [
+        "%OWNER%:(F)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
+    0o755: [
+        "%OWNER%:(F)",
+        _ICACLS_SID_USERS + ":(RX)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
+    0o775: [
+        "%OWNER%:(F)",
+        _ICACLS_SID_USERS + ":(M)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
+    0o777: [
+        "%OWNER%:(F)",
+        _ICACLS_SID_USERS + ":(F)",
+        _ICACLS_SID_SYSTEM + ":(F)",
+        _ICACLS_SID_ADMINISTRATORS + ":(F)",
+    ],
 }
 
 
@@ -270,7 +309,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
     """
         Escape a string for inclusion inside PowerShell single quotes.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -943,10 +982,20 @@ class WindowsFilesystemManager(BaseFeatureManager):
     ) -> WindowsFilesystemActionResult:
         """
             Approximate POSIX ``chmod`` semantics on Windows by mapping
-            ``mode`` to a list of ``icacls /grant`` arguments via
-            :func:`_mode_to_icacls_grants` and dispatching ``icacls
-            <path> /inheritance:r /grant <grant1> /grant <grant2>
-            ...``.
+            ``mode`` to the exact explicit DACL via
+            :func:`_mode_to_icacls_grants` (MYT-286, D38) and
+            dispatching ONE ``icacls`` call that drops inherited ACEs
+            (``/inheritance:r``), removes every other explicit entry
+            (``/remove *<sid>`` for each principal of the current
+            explicit DACL that the mode does not grant, ``/remove:d``
+            for the deny entries of those it does) and sets each grant
+            with ``/grant:r`` (which replaces earlier explicit grants
+            for that principal).  Built-in principals are addressed by
+            well-known SID (``*S-1-5-32-545`` Users, ``*S-1-5-18``
+            SYSTEM, ``*S-1-5-32-544`` Administrators); SYSTEM and
+            Administrators always keep full control.  With
+            ``recursive=True`` (``/T``) the removal list is computed
+            from ``path`` itself.
 
             Only a small canonical set of modes is supported (see
             :data:`_MODE_TO_ICACLS_GRANTS`).  Modes outside that table
@@ -954,9 +1003,9 @@ class WindowsFilesystemManager(BaseFeatureManager):
             caller can detect the unsupported case.
 
             Idempotent (non-recursive): when ``Get-Acl``'s
-            access-rule set, after canonicalisation, already matches
-            the requested mode's grant list, returns ``SKIPPED``.
-            Recursive invocations always run.
+            access-rule set contains every grant of the mode and no
+            other entry, returns ``SKIPPED``.  Recursive invocations
+            always run.
 
             :param path: The target path.
             :param mode: The mode (int or octal-style string).
@@ -1251,7 +1300,24 @@ class WindowsFilesystemManager(BaseFeatureManager):
         recursive: bool,
     ) -> list[str]:
         """
-            Build the ``icacls`` argv for ``chmod``.
+            Build the argv for ``chmod``: one ``icacls`` call that makes
+            ``grants`` the exact explicit DACL of ``path`` (MYT-286,
+            D38).
+
+            The script resolves the SID of every grant principal
+            (``*S-...`` entries are SIDs already; names are translated
+            with ``NTAccount.Translate``), reads the current explicit
+            ACEs with ``Get-Acl``, and calls::
+
+                icacls <path> /inheritance:r
+                    [/remove *<sid> ...]      (principals not granted)
+                    [/remove:d *<sid> ...]    (deny ACEs of granted ones)
+                    /grant:r <grant1> /grant:r <grant2> ... [/T]
+
+            ``/grant:r``, ``/remove[:g|:d]`` and ``/inheritance:r``
+            belong to the same ``icacls`` syntax form, so the change is
+            a single invocation.  The script exits with icacls' exit
+            code.
 
             :param path: Target path.
             :param grants: Pre-rendered grant strings (with owner
@@ -1261,25 +1327,47 @@ class WindowsFilesystemManager(BaseFeatureManager):
             :returns: The full PowerShell argv.
         """
         escaped_path = _ps_escape_single_quoted(value=path)
-        if recursive:
-            recurse_token = " /T"
-        else:
-            recurse_token = ""
-        grant_fragments: list[str] = []
+        principal_tokens: list[str] = []
+        grant_tokens: list[str] = []
         for grant in grants:
-            escaped_grant = _ps_escape_single_quoted(value=grant)
-            grant_fragments.append("/grant '{}'".format(escaped_grant))
-        if len(grant_fragments) == 0:
-            grant_section = ""
-        else:
-            grant_section = " " + " ".join(grant_fragments)
-        script = (
-            "icacls '{path}' /inheritance:r{grants}{recurse}"
-        ).format(
-            path=escaped_path,
-            grants=grant_section,
-            recurse=recurse_token,
-        )
+            principal = grant.rsplit(":(", 1)[0]
+            principal_tokens.append(
+                "'{}'".format(_ps_escape_single_quoted(value=principal)),
+            )
+            grant_tokens.append(
+                "'/grant:r', '{}'".format(_ps_escape_single_quoted(value=grant)),
+            )
+        statements: list[str] = [
+            "$ErrorActionPreference = 'Stop'",
+            "$ccaiPath = '{}'".format(escaped_path),
+            (
+                "$ccaiKeep = @(foreach ($ccaiName in @({names})) {{ "
+                "if ($ccaiName.StartsWith('*')) {{ $ccaiName.Substring(1) }} "
+                "else {{ (New-Object System.Security.Principal.NTAccount("
+                "$ccaiName)).Translate("
+                "[System.Security.Principal.SecurityIdentifier]).Value }} }})"
+            ).format(names=", ".join(principal_tokens)),
+            "$ccaiArgs = @($ccaiPath, '/inheritance:r')",
+            (
+                "foreach ($ccaiSid in @((Get-Acl -LiteralPath $ccaiPath).Access "
+                "| Where-Object { -not $_.IsInherited } "
+                "| ForEach-Object { $_.IdentityReference.Translate("
+                "[System.Security.Principal.SecurityIdentifier]).Value } "
+                "| Sort-Object -Unique)) { "
+                "if ($ccaiKeep -contains $ccaiSid) "
+                "{ $ccaiArgs += @('/remove:d', ('*' + $ccaiSid)) } "
+                "else { $ccaiArgs += @('/remove', ('*' + $ccaiSid)) } }"
+            ),
+        ]
+        if len(grant_tokens) > 0:
+            statements.append(
+                "$ccaiArgs += @({})".format(", ".join(grant_tokens)),
+            )
+        if recursive:
+            statements.append("$ccaiArgs += @('/T')")
+        statements.append("icacls.exe @ccaiArgs")
+        statements.append("exit $LASTEXITCODE")
+        script = "; ".join(statements)
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
@@ -1516,7 +1604,8 @@ class WindowsFilesystemManager(BaseFeatureManager):
         """
             Tolerant comparison: True when ``Get-Acl``'s
             ``AccessToString`` already contains every expected grant
-            string as a substring.
+            string as a substring and has no other entry (one line per
+            expected grant; MYT-286: chmod sets the exact DACL).
 
             ``AccessToString`` is a multi-line text rendering of the
             access-rule set; a substring search is the simplest
@@ -1544,6 +1633,13 @@ class WindowsFilesystemManager(BaseFeatureManager):
             if grant not in access_text:
                 rtnval = False
                 return rtnval
+        access_lines = [
+            line for line in access_text.splitlines()
+            if len(line.strip()) > 0
+        ]
+        if len(access_lines) != len(set(expected_grants)):
+            rtnval = False
+            return rtnval
         rtnval = True
         return rtnval
 

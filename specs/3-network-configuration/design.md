@@ -175,7 +175,7 @@ client registry keys, and `Rename-Computer` writes to
 
 | Operation | PowerShell command |
 |---|---|
-| configure_interface | `Remove-NetIPAddress -InterfaceAlias '<n>' -Confirm:$false; New-NetIPAddress -InterfaceAlias '<n>' -IPAddress '<a>' -PrefixLength <p> [-DefaultGateway '<g>']` |
+| configure_interface | `New-NetIPAddress -InterfaceAlias '<n>' -IPAddress '<a>' -PrefixLength <p>` (if absent); then `Remove-NetIPAddress -InterfaceAlias '<n>' -IPAddress <old> -Confirm:$false` per other IPv4 address; then, with a gateway, replace the `0.0.0.0/0` route via `Remove-NetRoute` / `New-NetRoute -NextHop '<g>'` (MYT-200) |
 | enable_interface | `Enable-NetAdapter -Name '<n>'` |
 | disable_interface | `Disable-NetAdapter -Name '<n>' -Confirm:$false` |
 | add_route | `New-NetRoute -InterfaceAlias '<iface>' -DestinationPrefix '<dest>' -NextHop '<gw>'` |

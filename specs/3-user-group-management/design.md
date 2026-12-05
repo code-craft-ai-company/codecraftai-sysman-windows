@@ -19,9 +19,9 @@ All system interaction is delegated to a command runner implementing the
 `ICommandRunner` interface.  No direct .NET interop, WMI interop, or `subprocess`
 calls are made inside the module.
 
-Passwords are delivered to PowerShell via a parameterised script whose `$Plaintext`
-parameter value is streamed on the runner's stdin rather than the command line.  The
-script converts the plaintext to a `SecureString` before invoking the cmdlet, and the
+Passwords are streamed on the runner's stdin rather than the command line; the script
+reads them with `[Console]::In.ReadLine()` (MYT-250, D38) and converts the plaintext to
+a `SecureString` before invoking the cmdlet, and the
 manager stores only a sanitised argv (with `"<redacted>"` in place of any parameter
 that might otherwise carry plaintext) in `WindowsUserGroupActionResult.command`.
 
@@ -256,11 +256,11 @@ stdin.
 
 | Operation | PowerShell script (abbreviated) |
 |---|---|
-| create_user | `param([string]$Plaintext); $sec = ConvertTo-SecureString -String $Plaintext -AsPlainText -Force; New-LocalUser -Name '<name>' -FullName '<comment>' -Description '<comment>' -Password $sec` |
+| create_user | `$pw = ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine()); New-LocalUser -Name '<name>' -FullName '<comment>' -Description '<comment>' -Password $pw` (password on stdin) |
 | delete_user (+home) | `Remove-LocalUser -Name '<name>'; Remove-Item -Recurse -Force '<profile_root>\\<name>'` |
 | delete_user | `Remove-LocalUser -Name '<name>'` |
 | modify_user | `Set-LocalUser -Name '<name>' -FullName '<comment>' -Description '<comment>'` (plus `Move-Item` + `Set-ItemProperty` when `move_home=True`) |
-| set_password | `param([string]$Plaintext); $sec = ConvertTo-SecureString -String $Plaintext -AsPlainText -Force; Set-LocalUser -Name '<name>' -Password $sec` |
+| set_password | `$pw = ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine()); Set-LocalUser -Name '<name>' -Password $pw` (password on stdin) |
 | lock_account | `Disable-LocalUser -Name '<name>'` |
 | unlock_account | `Enable-LocalUser -Name '<name>'` |
 

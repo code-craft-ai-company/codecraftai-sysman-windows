@@ -18,15 +18,15 @@
     |                             | parse                             |
     +-----------------------------+-----------------------------------+
     | ``set_sshd_setting``        | ``Get-Content`` + parse + render +|
-    |                             | ``Set-Content``                   |
+    |                             | ``[IO.File]::WriteAllText``       |
     +-----------------------------+-----------------------------------+
     | ``remove_sshd_setting``     | ``Get-Content`` + parse + render +|
-    |                             | ``Set-Content``                   |
+    |                             | ``[IO.File]::WriteAllText``       |
     +-----------------------------+-----------------------------------+
     | ``list_sshd_settings``      | ``Get-Content`` + parse           |
     +-----------------------------+-----------------------------------+
     | ``add_match_block`` /       | ``Get-Content`` + parse + render +|
-    | ``remove_match_block``      | ``Set-Content``                   |
+    | ``remove_match_block``      | ``[IO.File]::WriteAllText``       |
     +-----------------------------+-----------------------------------+
     | ``list_match_blocks``       | ``Get-Content`` + parse           |
     +-----------------------------+-----------------------------------+
@@ -37,13 +37,18 @@
     | ``list_authorized_keys``    | ``Get-Content``                   |
     +-----------------------------+-----------------------------------+
     | ``add_authorized_key`` /    | ``Get-Content`` + render +        |
-    | ``remove_authorized_key``   | ``Set-Content``                   |
+    | ``remove_authorized_key``   | ``[IO.File]::WriteAllText``       |
     +-----------------------------+-----------------------------------+
 
     File I/O policy:
         Reads use PowerShell ``Get-Content -Raw -Encoding utf8``;
-        writes use PowerShell ``Set-Content`` with the rendered file
-        passed via ``[Console]::In.ReadToEnd()`` (stdin).  This module
+        writes use ``[System.IO.File]::WriteAllText(<path>, $content,
+        (New-Object System.Text.UTF8Encoding $false))`` with the
+        rendered file passed via ``[Console]::In.ReadToEnd()``
+        (stdin).  ``UTF8Encoding($false)`` writes UTF-8 without a
+        byte-order mark (MYT-649, D38): Windows PowerShell 5.1's
+        ``Set-Content -Encoding utf8`` prepends a BOM, which sshd
+        reads as part of the first keyword / key line.  This module
         does NOT consume an :class:`IFileOperator`.
 
     Reload mechanism:
@@ -125,6 +130,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -145,6 +151,10 @@ _DEFAULT_AUTHORIZED_KEYS_TEMPLATE = (
 _DEFAULT_ADMIN_AUTHORIZED_KEYS_PATH = (
     r"C:\ProgramData\ssh\administrators_authorized_keys"
 )
+
+# Well-known SIDs (independent of the display language).
+_SID_BUILTIN_ADMINISTRATORS = "S-1-5-32-544"
+_SID_LOCAL_SYSTEM = "S-1-5-18"
 _DEFAULT_SERVICE_NAME = "sshd"
 
 _MATCH_KEYWORD = "Match"
@@ -283,6 +293,32 @@ class WindowsSshServerConfigurationManager(BaseFeatureManager):
     result_class = WindowsSshActionResult
     status_class = WindowsSshActionStatus
     feature_name = "ssh-server-configuration"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsSshServerConfigurationManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsSshServerConfigurationManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsSshServerConfigurationManagerConfig()
+        elif not isinstance(config, WindowsSshServerConfigurationManagerConfig):
+            config = WindowsSshServerConfigurationManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs — sshd_config
@@ -737,7 +773,9 @@ class WindowsSshServerConfigurationManager(BaseFeatureManager):
             docstring for the rationale.
         """
         path = self._authorized_keys_path(user=user, is_admin=is_admin)
-        write_command = self._build_set_content_argv(path=path)
+        write_command = self._build_set_content_argv(
+            path=path, restrict_to_administrators=is_admin,
+        )
 
         parsed_new = _parse_authorized_key_line(line=key)
         if parsed_new is None:
@@ -808,7 +846,9 @@ class WindowsSshServerConfigurationManager(BaseFeatureManager):
             Remove the entry whose fingerprint matches.
         """
         path = self._authorized_keys_path(user=user, is_admin=is_admin)
-        write_command = self._build_set_content_argv(path=path)
+        write_command = self._build_set_content_argv(
+            path=path, restrict_to_administrators=is_admin,
+        )
 
         existing = self._read_file(path=path)
         if existing is None:
@@ -931,20 +971,55 @@ class WindowsSshServerConfigurationManager(BaseFeatureManager):
         ]
         return rtnval
 
-    def _build_set_content_argv(self, *, path: str) -> list:
+    def _build_set_content_argv(
+        self,
+        *,
+        path: str,
+        restrict_to_administrators: bool = False,
+    ) -> list:
         """
-            Build the argv used to write a plain-text file via
-            ``Set-Content``.  Content is supplied on stdin.
+            Build the argv used to write a plain-text file, BOM-free
+            UTF-8, via ``[System.IO.File]::WriteAllText`` with
+            ``UTF8Encoding($false)`` (MYT-649, D38).  Content is
+            supplied on stdin.
+
+            With ``restrict_to_administrators`` the script also sets
+            the ACL OpenSSH for Windows requires on
+            ``administrators_authorized_keys``: inheritance removed,
+            access for Administrators and SYSTEM only (the
+            ``icacls.exe ... /inheritance:r /grant`` command of the
+            Microsoft key-management guide, with well-known SIDs
+            instead of localised names).  A file created under
+            ``%ProgramData%\\ssh`` otherwise inherits access for
+            other users and sshd ignores it.  That variant stops on
+            the first error, so a failed write is not hidden by the
+            exit code of ``icacls``.
 
             :param path: The destination file path.
+            :param restrict_to_administrators: ``True`` for the
+                                               administrators key file.
 
             :returns: The argv list.
         """
         escaped_path = _ps_escape_single_quoted(value=path)
         script = (
             "$content = [Console]::In.ReadToEnd(); "
-            "Set-Content -Path '{}' -Value $content -NoNewline -Encoding utf8"
+            "[System.IO.File]::WriteAllText('{}', $content, "
+            "(New-Object System.Text.UTF8Encoding $false))"
         ).format(escaped_path)
+        if restrict_to_administrators:
+            script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "{write}; "
+                "icacls.exe '{path}' /inheritance:r "
+                "/grant '*{admins}:F' /grant '*{system}:F' | Out-Null; "
+                "exit $LASTEXITCODE"
+            ).format(
+                write=script,
+                path=escaped_path,
+                admins=_SID_BUILTIN_ADMINISTRATORS,
+                system=_SID_LOCAL_SYSTEM,
+            )
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
@@ -1030,7 +1105,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped string.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 

@@ -23,7 +23,7 @@ r"""
     |                        | (or ``certreq.exe`` for AD CS)      |
     +------------------------+-------------------------------------+
     | ``renew_certificate``  | ``Get-ChildItem 'Cert:\\<s>' \|``   |
-    |                        | ``Where-Object Subject -like ... \|``|
+    |                        | ``Where-Object FriendlyName -eq``   |
     |                        | ``ForEach-Object {                  |
     |                        | New-SelfSignedCertificate           |
     |                        | -CloneCert $_                       |
@@ -52,6 +52,19 @@ r"""
     | ``import_certificate`` | ``Import-PfxCertificate`` (PFX) or  |
     |                        | ``Import-Certificate`` (cert)       |
     +------------------------+-------------------------------------+
+
+    Alias model (MYT-196, D38):
+        The caller's alias is stored in the certificate's
+        ``FriendlyName`` (``New-SelfSignedCertificate -FriendlyName``
+        on request and renew; ``$cert.FriendlyName = '<alias>'`` on
+        the certificates ``Import-PfxCertificate`` /
+        ``Import-Certificate`` return) and every lookup selects on
+        ``$_.FriendlyName -eq '<alias>'`` (an exact comparison, no
+        wildcards).  When several certificates carry the alias (a
+        renewal keeps the old one), renew / export / get operate on
+        the one with the latest ``NotAfter``; revoke removes every
+        certificate carrying the alias.  Certificates created before
+        this change have no FriendlyName and are not found by alias.
 
     PFX vs PEM handling:
         ``include_private_key=True`` on :meth:`export_certificate`
@@ -96,6 +109,7 @@ r"""
 
 import json
 import os
+import re
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -108,6 +122,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -121,6 +136,10 @@ _PS_NONINTERACTIVE = "-NonInteractive"
 _PS_COMMAND = "-Command"
 
 _DEFAULT_CERT_STORE = "LocalMachine\\My"
+
+# ``-KeyAlgorithm`` takes a bare CNG algorithm name (``RSA``,
+# ``ECDSA_nistP256`` ...).
+_KEY_ALGORITHM_PATTERN = re.compile(r"[A-Za-z0-9_]+")
 
 
 WindowsCertIssuanceActionStatus = ActionStatus
@@ -300,6 +319,32 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
     status_class = WindowsCertIssuanceActionStatus
     feature_name = "certificate-issuance"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsCertIssuanceManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsCertIssuanceManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsCertIssuanceManagerConfig()
+        elif not isinstance(config, WindowsCertIssuanceManagerConfig):
+            config = WindowsCertIssuanceManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Write verbs
     # ------------------------------------------------------------------
@@ -384,10 +429,12 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "$cert = Get-ChildItem -Path '{store}' "
-            "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+            "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
+            "| Sort-Object NotAfter -Descending "
             "| Select-Object -First 1; "
             "if ($null -eq $cert) {{ exit 2 }}; "
             "New-SelfSignedCertificate -CloneCert $cert "
+            "-FriendlyName '{alias}' "
             "-CertStoreLocation '{store}' | Out-Null"
         ).format(store=escaped_store, alias=escaped_alias)
         argv = _build_powershell_argv(
@@ -474,7 +521,7 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
             script = (
                 "$ErrorActionPreference = 'Stop'; "
                 "Get-ChildItem -Path '{store}' "
-                "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+                "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
                 "| Remove-Item -Force"
             ).format(store=escaped_store, alias=escaped_alias)
             argv = _build_powershell_argv(
@@ -575,7 +622,8 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
                 "$pw = ConvertTo-SecureString -String $plain "
                 "-AsPlainText -Force; "
                 "$cert = Get-ChildItem -Path '{store}' "
-                "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+                "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
+                "| Sort-Object NotAfter -Descending "
                 "| Select-Object -First 1; "
                 "if ($null -eq $cert) {{ exit 2 }}; "
                 "Export-PfxCertificate -Cert $cert "
@@ -589,7 +637,8 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
             script = (
                 "$ErrorActionPreference = 'Stop'; "
                 "$cert = Get-ChildItem -Path '{store}' "
-                "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+                "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
+                "| Sort-Object NotAfter -Descending "
                 "| Select-Object -First 1; "
                 "if ($null -eq $cert) {{ exit 2 }}; "
                 "Export-Certificate -Cert $cert "
@@ -674,9 +723,8 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
             field.
 
             :param path: Source file path.
-            :param alias: Target alias (recorded on the result; the
-                          actual alias on Windows is the cert's
-                          Subject CN).
+            :param alias: Target alias, stored in the imported
+                          certificates' ``FriendlyName``.
             :param passphrase: PFX password (required for PFX).
 
             :returns: The :class:`WindowsCertIssuanceActionResult`.
@@ -715,6 +763,7 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
         store_path = self._store_path()
         escaped_store = _ps_escape_single_quoted(value=store_path)
         escaped_path = _ps_escape_single_quoted(value=path)
+        escaped_alias = _ps_escape_single_quoted(value=alias)
 
         if is_pfx:
             script = (
@@ -722,16 +771,24 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
                 "$plain = [Console]::In.ReadLine(); "
                 "$pw = ConvertTo-SecureString -String $plain "
                 "-AsPlainText -Force; "
-                "Import-PfxCertificate -FilePath '{path}' "
-                "-CertStoreLocation 'Cert:\\{store}' "
-                "-Password $pw | Out-Null"
-            ).format(path=escaped_path, store=escaped_store)
+                "$imported = Import-PfxCertificate -FilePath '{path}' "
+                "-CertStoreLocation '{store}' "
+                "-Password $pw; "
+                "foreach ($c in @($imported)) {{ "
+                "$c.FriendlyName = '{alias}' }}"
+            ).format(
+                path=escaped_path, store=escaped_store, alias=escaped_alias,
+            )
         else:
             script = (
                 "$ErrorActionPreference = 'Stop'; "
-                "Import-Certificate -FilePath '{path}' "
-                "-CertStoreLocation 'Cert:\\{store}' | Out-Null"
-            ).format(path=escaped_path, store=escaped_store)
+                "$imported = Import-Certificate -FilePath '{path}' "
+                "-CertStoreLocation '{store}'; "
+                "foreach ($c in @($imported)) {{ "
+                "$c.FriendlyName = '{alias}' }}"
+            ).format(
+                path=escaped_path, store=escaped_store, alias=escaped_alias,
+            )
 
         argv = _build_powershell_argv(
             powershell=cfg.powershell_executable, script=script,
@@ -807,7 +864,7 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
             "Get-ChildItem -Path '{store}' "
             "| Select-Object Thumbprint,Subject,Issuer,"
             "NotBefore,NotAfter,SerialNumber,DnsNameList,"
-            "SignatureAlgorithm,PSPath "
+            "SignatureAlgorithm,PSPath,FriendlyName "
             "| ConvertTo-Json -Compress -Depth 5"
         ).format(store=escaped_store)
         argv = _build_powershell_argv(
@@ -845,19 +902,41 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
                 san_quoted.append("'{}'".format(escaped))
             san_args = " -DnsName @({})".format(", ".join(san_quoted))
 
+        # ``key_algorithm`` is interpolated as a bare token, so it must
+        # be one: letters, digits and underscores (``RSA``,
+        # ``ECDSA_nistP256`` ...).  Anything else is refused before a
+        # command is built.
+        key_algorithm = str(spec.key_algorithm)
+        if _KEY_ALGORITHM_PATTERN.fullmatch(key_algorithm) is None:
+            rejected = self._build_result(
+                status=WindowsCertIssuanceActionStatus.FAILED,
+                alias=spec.alias,
+                subject=spec.common_name,
+                fingerprint=None,
+                command=None,
+                detail="unsupported key_algorithm: {!r}".format(
+                    spec.key_algorithm,
+                ),
+            )
+            return rejected
+
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "New-SelfSignedCertificate "
             "-Subject 'CN={cn}' "
+            "-FriendlyName '{alias}' "
             "-CertStoreLocation '{store}'{sans} "
             "-KeyAlgorithm {alg} "
-            "-KeyLength {bits} | Out-Null"
+            "-KeyLength {bits} "
+            "-NotAfter (Get-Date).AddDays({days}) | Out-Null"
         ).format(
             cn=escaped_cn,
+            alias=_ps_escape_single_quoted(value=spec.alias),
             store=escaped_store,
             sans=san_args,
-            alg=spec.key_algorithm,
-            bits=spec.key_length,
+            alg=key_algorithm,
+            bits=int(spec.key_length),
+            days=int(spec.validity_days),
         )
         argv = _build_powershell_argv(
             powershell=cfg.powershell_executable, script=script,
@@ -967,11 +1046,18 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
 
     def _store_path(self) -> str:
         """
-            Return the bare ``LocalMachine\\My``-style store path
-            used by the manager (no ``Cert:\\`` prefix).
+            Return the certificate-provider path of the configured
+            store, e.g. ``Cert:\\LocalMachine\\My``.
+
+            ``config.cert_store`` is documented without the
+            ``Cert:\\`` drive (``LocalMachine\\My``).  Without the
+            drive PowerShell resolves the value as a FileSystem path
+            relative to the current directory, so the drive is added
+            here, once, for every verb.  A value that already carries
+            the drive is returned unchanged.
         """
         cfg = self._typed_config()
-        rtnval = cfg.cert_store
+        rtnval = _normalise_store_path(cert_store=cfg.cert_store)
         return rtnval
 
     def _cert_dir(self) -> str:
@@ -1000,10 +1086,11 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "Get-ChildItem -Path '{store}' -Recurse "
-            "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+            "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
+            "| Sort-Object NotAfter -Descending "
             "| Select-Object Thumbprint,Subject,Issuer,"
             "NotBefore,NotAfter,SerialNumber,DnsNameList,"
-            "SignatureAlgorithm,PSPath "
+            "SignatureAlgorithm,PSPath,FriendlyName "
             "| ConvertTo-Json -Compress -Depth 5"
         ).format(store=escaped_store, alias=escaped_alias)
         argv = _build_powershell_argv(
@@ -1135,7 +1222,8 @@ class WindowsCertificateIssuanceManager(BaseFeatureManager):
             "$ErrorActionPreference = 'SilentlyContinue'; "
             "if (-not (Test-Path -Path '{dest}')) {{ exit 1 }}; "
             "$cert = Get-ChildItem -Path '{store}' "
-            "| Where-Object {{ $_.Subject -like '*CN={alias}*' }} "
+            "| Where-Object {{ $_.FriendlyName -eq '{alias}' }} "
+            "| Sort-Object NotAfter -Descending "
             "| Select-Object -First 1; "
             "if ($null -eq $cert) {{ exit 1 }}; "
             "$dest = Get-PfxCertificate -FilePath '{dest}'; "
@@ -1194,7 +1282,24 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped string.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
+    return rtnval
+
+
+def _normalise_store_path(*, cert_store: str) -> str:
+    """
+        Add the ``Cert:\\`` provider drive to a store location that
+        does not carry it.
+
+        :param cert_store: ``LocalMachine\\My`` or
+                           ``Cert:\\LocalMachine\\My``.
+
+        :returns: The store path with the ``Cert:\\`` drive.
+    """
+    if cert_store.lower().startswith("cert:"):
+        rtnval = cert_store
+        return rtnval
+    rtnval = "Cert:\\{}".format(cert_store.lstrip("\\"))
     return rtnval
 
 
@@ -1295,14 +1400,19 @@ def _parse_powershell_certificates(*, stdout: str) -> list:
 
         is_self_signed = subject == issuer
 
-        # alias defaults to the subject's CN component when the caller
-        # has not supplied one.
+        # The alias is the certificate's FriendlyName (MYT-196, D38);
+        # certificates without one fall back to the subject's CN
+        # component.
+        friendly_raw = record.get("FriendlyName", None)
         alias_value = ""
-        for chunk in subject.split(","):
-            chunk_clean = chunk.strip()
-            if chunk_clean.upper().startswith("CN="):
-                alias_value = chunk_clean[len("CN="):].strip()
-                break
+        if friendly_raw is not None:
+            alias_value = str(friendly_raw).strip()
+        if len(alias_value) == 0:
+            for chunk in subject.split(","):
+                chunk_clean = chunk.strip()
+                if chunk_clean.upper().startswith("CN="):
+                    alias_value = chunk_clean[len("CN="):].strip()
+                    break
         if len(alias_value) == 0:
             alias_value = thumbprint_norm
 
@@ -1352,8 +1462,11 @@ def _days_until(*, not_after: str) -> Optional[int]:
         - ``"2030-01-01 00:00:00"``
         - ``"2030-01-01T00:00:00Z"``
         - ``"2030-01-01T00:00:00+00:00"``
-        - the ``\\/Date(.../)`` form some older PowerShell ConvertTo-Json
-          builds emit (handled by stripping the wrapper).
+        - the ``/Date(<ms>)/`` form Windows PowerShell 5.1's
+          ConvertTo-Json emits for a ``DateTime``.  On the wire it is
+          ``"\\/Date(...)\\/"``; the backslashes are JSON escapes, so
+          after ``json.loads`` the value starts with ``/Date(``.  The
+          still-escaped spelling is accepted as well.
     """
     if len(not_after) == 0:
         rtnval: Optional[int] = None
@@ -1361,8 +1474,17 @@ def _days_until(*, not_after: str) -> Optional[int]:
 
     text = not_after.strip()
 
-    if text.startswith("\\/Date(") and text.endswith(")\\/"):
-        inner = text[len("\\/Date("):-len(")\\/")]
+    date_prefix: Optional[str] = None
+    date_suffix: Optional[str] = None
+    if text.startswith("/Date(") and text.endswith(")/"):
+        date_prefix = "/Date("
+        date_suffix = ")/"
+    elif text.startswith("\\/Date(") and text.endswith(")\\/"):
+        date_prefix = "\\/Date("
+        date_suffix = ")\\/"
+
+    if date_prefix is not None and date_suffix is not None:
+        inner = text[len(date_prefix):-len(date_suffix)]
         # The form may be "1893456000000" or "1893456000000+0000"
         plus_at = inner.find("+")
         minus_at = inner.find("-", 1)

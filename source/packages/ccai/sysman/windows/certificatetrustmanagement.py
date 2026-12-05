@@ -20,18 +20,18 @@
     +-----------------------------+-----------------------------------+
     | ``remove_trusted_cert``     | PowerShell ``Get-ChildItem        |
     |                             | '<store>' | Where-Object {        |
-    |                             | $_.Thumbprint -eq '<fp>' } |      |
-    |                             | Remove-Item``                     |
+    |                             | <SHA-256 of RawData> -eq '<fp>' } |
+    |                             | | Remove-Item``                   |
     +-----------------------------+-----------------------------------+
     | ``list_trusted_certs``      | PowerShell ``Get-ChildItem        |
     |                             | '<store>' | Select-Object         |
-    |                             | Thumbprint,Subject,Issuer,        |
+    |                             | Sha256,Subject,Issuer,            |
     |                             | NotBefore,NotAfter,SerialNumber | |
     |                             | ConvertTo-Json -Compress``        |
     +-----------------------------+-----------------------------------+
     | ``get_cert_details``        | PowerShell ``Get-ChildItem        |
     |                             | '<store>' -Recurse | Where-Object |
-    |                             | { $_.Thumbprint -eq '<fp>' } |    |
+    |                             | { <SHA-256> -eq '<fp>' } |        |
     |                             | ConvertTo-Json -Compress``        |
     +-----------------------------+-----------------------------------+
     | ``update_trust_store``      | no-op SUCCESS (Windows applies    |
@@ -44,11 +44,17 @@
         - ``"system-ca-intermediate"`` -> ``Cert:\\LocalMachine\\CA``
         - ``"user-ca-intermediate"`` -> ``Cert:\\CurrentUser\\CA``
 
-    Fingerprint format:
-        Windows Certificate Store ``Thumbprint`` is uppercase hex with
-        no colons (e.g. ``"AB12CD..."``).  The pure-Python fingerprint
-        helper produces the same form so the value flows through to
-        ``Where-Object`` without translation.
+    Fingerprint format (MYT-491, D38):
+        The public certificate identifier is the SHA-256 digest of the
+        DER encoding, uppercase hex with no colons (e.g.
+        ``"AB12CD..."``, 64 characters), everywhere: ``add`` computes it
+        locally, and every store lookup and listing computes it in
+        PowerShell from the certificate's ``RawData`` (the DER bytes)
+        with ``[Security.Cryptography.SHA256]`` and
+        ``[BitConverter]::ToString``.  The store's own ``Thumbprint``
+        property is the SHA-1 digest and is never reported; lookups
+        still accept a 40-character SHA-1 thumbprint as input for
+        compatibility (the two lengths cannot collide).
 
     PowerShell scripting policy:
         Path components and fingerprints supplied to PowerShell are
@@ -77,6 +83,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -99,6 +106,23 @@ _LOCALMACHINE_CA = r"Cert:\LocalMachine\CA"
 _CURRENTUSER_CA = r"Cert:\CurrentUser\CA"
 
 _CURRENTUSER_PREFIX = r"Cert:\CurrentUser"
+
+# SHA-256 of the certificate's DER bytes (``X509Certificate2.RawData``)
+# as uppercase hex without separators, evaluated per pipeline object
+# (MYT-491, D38).  ``[BitConverter]::ToString`` renders ``AB-12-...``;
+# the dashes are removed.
+_PS_CERT_SHA256 = (
+    "([BitConverter]::ToString([Security.Cryptography.SHA256]::Create()"
+    ".ComputeHash($_.RawData)) -replace '-','')"
+)
+
+# Columns selected for list / details; ``Sha256`` is a calculated
+# property holding :data:`_PS_CERT_SHA256`.
+_PS_CERT_SELECT = (
+    "Select-Object @{{Name='Sha256';Expression={{{sha}}}}},"
+    "Subject,Issuer,NotBefore,NotAfter,SerialNumber,PSPath,"
+    "EnhancedKeyUsageList"
+).format(sha=_PS_CERT_SHA256)
 
 _PEM_BEGIN = "-----BEGIN CERTIFICATE-----"
 _PEM_END = "-----END CERTIFICATE-----"
@@ -224,6 +248,32 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
     status_class = WindowsCertTrustActionStatus
     feature_name = "certificate-trust-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsCertTrustManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsCertTrustManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsCertTrustManagerConfig()
+        elif not isinstance(config, WindowsCertTrustManagerConfig):
+            config = WindowsCertTrustManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Write verbs
     # ------------------------------------------------------------------
@@ -344,12 +394,17 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         fingerprint: str,
     ) -> WindowsCertTrustActionResult:
         """
-            Remove the trusted certificate whose Thumbprint matches.
+            Remove the trusted certificate whose SHA-256 fingerprint
+            (as reported by :meth:`add_trusted_cert`,
+            :meth:`list_trusted_certs` and :meth:`get_cert_details`)
+            matches.
 
             :param store: The abstract store name.
-            :param fingerprint: SHA-1 / SHA-256 thumbprint, colonised
-                                or non-colonised.  Normalised to
-                                uppercase no-colon for comparison.
+            :param fingerprint: SHA-256 fingerprint (a SHA-1
+                                thumbprint is also accepted),
+                                colonised or non-colonised.
+                                Normalised to uppercase no-colon for
+                                comparison.
 
             :returns: The :class:`WindowsCertTrustActionResult`.
         """
@@ -496,10 +551,13 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
     ) -> Optional[WindowsCertTrustInfo]:
         """
             Look up a single certificate across every supported store
-            by Thumbprint.
+            by its SHA-256 fingerprint (a SHA-1 thumbprint is also
+            accepted).  The returned info reports the SHA-256
+            fingerprint.
 
-            :param fingerprint: SHA-1 / SHA-256 thumbprint, colonised
-                                or non-colonised.
+            :param fingerprint: SHA-256 fingerprint or SHA-1
+                                thumbprint, colonised or
+                                non-colonised.
 
             :returns: The :class:`WindowsCertTrustInfo`, or ``None``
                       when no match is found.
@@ -519,10 +577,11 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
                 stdout=run_result.stdout,
                 store=store_name,
             )
-            for info in parsed:
-                if info.fingerprint == normalized:
-                    rtnval: Optional[WindowsCertTrustInfo] = info
-                    return rtnval
+            # The PowerShell filter already matched the identifier
+            # (SHA-256 or SHA-1); the info reports SHA-256.
+            if len(parsed) > 0:
+                rtnval: Optional[WindowsCertTrustInfo] = parsed[0]
+                return rtnval
         rtnval = None
         return rtnval
 
@@ -631,10 +690,11 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         fingerprint: str,
     ) -> bool:
         """
-            Probe a Windows certificate store for a Thumbprint match.
+            Probe a Windows certificate store for a certificate whose
+            SHA-256 fingerprint (or SHA-1 thumbprint) matches.
 
             :param store_path: PowerShell-style store path.
-            :param fingerprint: Uppercase no-colon thumbprint.
+            :param fingerprint: Uppercase no-colon fingerprint.
 
             :returns: ``True`` when present, ``False`` when absent.
         """
@@ -643,10 +703,13 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "$found = Get-ChildItem -Path '{store}' "
-            "| Where-Object {{ $_.Thumbprint -eq '{fp}' }}; "
+            "| {match}; "
             "if ($null -eq $found) {{ exit 1 }} "
             "else {{ exit 0 }}"
-        ).format(store=escaped_store, fp=escaped_fp)
+        ).format(
+            store=escaped_store,
+            match=_ps_where_fingerprint(escaped_fingerprint=escaped_fp),
+        )
         command = self._build_powershell_argv(script=script)
         run_result = self._runner.run(list(command), elevated=False)
         rtnval = run_result.exit_code == 0
@@ -691,16 +754,20 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         fingerprint: str,
     ) -> list:
         """
-            Build the argv that removes a certificate by Thumbprint.
+            Build the argv that removes a certificate by SHA-256
+            fingerprint (or SHA-1 thumbprint).
         """
         escaped_store = _ps_escape_single_quoted(value=store_path)
         escaped_fp = _ps_escape_single_quoted(value=fingerprint)
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "Get-ChildItem -Path '{store}' "
-            "| Where-Object {{ $_.Thumbprint -eq '{fp}' }} "
+            "| {match} "
             "| Remove-Item -Force"
-        ).format(store=escaped_store, fp=escaped_fp)
+        ).format(
+            store=escaped_store,
+            match=_ps_where_fingerprint(escaped_fingerprint=escaped_fp),
+        )
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
@@ -712,10 +779,9 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "Get-ChildItem -Path '{store}' "
-            "| Select-Object Thumbprint,Subject,Issuer,"
-            "NotBefore,NotAfter,SerialNumber,PSPath,EnhancedKeyUsageList "
+            "| {select} "
             "| ConvertTo-Json -Compress -Depth 5"
-        ).format(store=escaped_store)
+        ).format(store=escaped_store, select=_PS_CERT_SELECT)
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
@@ -733,11 +799,14 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "Get-ChildItem -Path '{store}' -Recurse "
-            "| Where-Object {{ $_.Thumbprint -eq '{fp}' }} "
-            "| Select-Object Thumbprint,Subject,Issuer,"
-            "NotBefore,NotAfter,SerialNumber,PSPath,EnhancedKeyUsageList "
+            "| {match} "
+            "| {select} "
             "| ConvertTo-Json -Compress -Depth 5"
-        ).format(store=escaped_store, fp=escaped_fp)
+        ).format(
+            store=escaped_store,
+            match=_ps_where_fingerprint(escaped_fingerprint=escaped_fp),
+            select=_PS_CERT_SELECT,
+        )
         rtnval = self._build_powershell_argv(script=script)
         return rtnval
 
@@ -774,6 +843,26 @@ class WindowsCertificateTrustManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 
 
+def _ps_where_fingerprint(*, escaped_fingerprint: str) -> str:
+    """
+        Build the ``Where-Object`` filter matching a certificate by its
+        SHA-256 fingerprint (computed from ``RawData``) or, for
+        compatibility, its SHA-1 ``Thumbprint`` (MYT-491, D38).
+        ``Get-ChildItem -Recurse`` also yields store folders, which
+        have no ``RawData``; the ``$_.RawData`` guard skips them.
+
+        :param escaped_fingerprint: The fingerprint, already escaped
+                                    for a single-quoted literal.
+
+        :returns: The ``Where-Object { ... }`` text.
+    """
+    rtnval = (
+        "Where-Object {{ $_.RawData -and "
+        "(({sha} -eq '{fp}') -or ($_.Thumbprint -eq '{fp}')) }}"
+    ).format(sha=_PS_CERT_SHA256, fp=escaped_fingerprint)
+    return rtnval
+
+
 def _ps_escape_single_quoted(*, value: str) -> str:
     """
         Escape a string for inclusion inside PowerShell single quotes.
@@ -782,7 +871,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped string.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -982,10 +1071,13 @@ def _parse_powershell_certificates(
     for record in records:
         if not isinstance(record, dict):
             continue
-        thumbprint = record.get("Thumbprint")
-        if thumbprint is None:
+        # MYT-491 (D38): the reported identifier is the SHA-256
+        # fingerprint computed in PowerShell, never the SHA-1
+        # Thumbprint.
+        sha256 = record.get("Sha256")
+        if sha256 is None or len(str(sha256)) == 0:
             continue
-        thumbprint_norm = _normalize_fingerprint(value=str(thumbprint))
+        thumbprint_norm = _normalize_fingerprint(value=str(sha256))
         subject = record.get("Subject", "")
         issuer = record.get("Issuer", "")
         not_before = record.get("NotBefore", "")

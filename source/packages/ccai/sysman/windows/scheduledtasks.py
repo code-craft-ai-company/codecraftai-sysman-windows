@@ -33,8 +33,11 @@
         * ``"weekly <day> HH:MM"`` -> ``New-ScheduledTaskTrigger -Weekly
           -DaysOfWeek <day> -At "HH:MM"``.
         * ``"every <N>min"`` -> ``-Once -At (Get-Date)
-          -RepetitionInterval (New-TimeSpan -Minutes <N>)
-          -RepetitionDuration ([TimeSpan]::MaxValue)``.
+          -RepetitionInterval (New-TimeSpan -Minutes <N>)``, with no
+          ``-RepetitionDuration`` (MYT-648, D38): Task Scheduler
+          repeats the pattern indefinitely when no duration is set
+          (RepetitionPattern.Duration), whereas
+          ``[TimeSpan]::MaxValue`` is rejected on current Windows.
         * ``"every <N>hour"``/``"hours"`` -> same with ``-Hours``.
 
         Anything else is rejected by :func:`_translate_schedule`, which
@@ -65,6 +68,10 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+from ccai.sysman.windows.powershellescaping import (
+    ps_escape_single_quoted,
+    ps_windows_command_line_expression,
 )
 
 
@@ -383,10 +390,11 @@ def _render_trigger_fragment(*, schedule_dict: dict) -> str:
     if kind == "every":
         unit = schedule_dict["unit"]
         amount = int(schedule_dict["amount"])
+        # MYT-648 (D38): no -RepetitionDuration; an unset duration
+        # repeats the pattern indefinitely.
         rtnval = (
             "New-ScheduledTaskTrigger -Once -At (Get-Date) "
-            "-RepetitionInterval (New-TimeSpan -{} {}) "
-            "-RepetitionDuration ([TimeSpan]::MaxValue)"
+            "-RepetitionInterval (New-TimeSpan -{} {})"
         ).format(unit, amount)
         return rtnval
 
@@ -413,9 +421,12 @@ def _render_action_fragment(*, spec: "WindowsTaskSpec") -> str:
     fragment = "New-ScheduledTaskAction -Execute '{}'".format(escaped_exec)
 
     if len(arguments) > 0:
-        joined = " ".join(arguments)
-        escaped_args = _ps_escape_single_quoted(value=joined)
-        fragment = fragment + " -Argument '{}'".format(escaped_args)
+        # ``-Argument`` is ONE command-line string.  Each argument is
+        # quoted by the Windows rules so that one with a space is not
+        # split when the task runs.
+        fragment = fragment + " -Argument {}".format(
+            ps_windows_command_line_expression(arguments=arguments),
+        )
 
     if spec.working_dir is not None and len(spec.working_dir) > 0:
         escaped_wd = _ps_escape_single_quoted(value=spec.working_dir)
@@ -534,7 +545,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped text.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 

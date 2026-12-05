@@ -19,11 +19,11 @@ users or groups should exist — it provides the capability to *manipulate them*
 reliably, idempotently, and with full auditability.  All system commands are executed
 exclusively through the `codecraftai-interfaces` command-runner abstraction, enabling
 dry-run simulation, auditing, and test mocking without requiring a live system.
-Passwords passed to `set_password` and `create_user` are converted to a
-`SecureString` via `ConvertTo-SecureString -AsPlainText -Force` *inside* the
-PowerShell script body, so the plaintext is never exposed to the Windows process
-command line; additionally the `WindowsUserGroupActionResult.command` field records
-only the literal argv and replaces any `$plaintext` parameter with `"<redacted>"`.
+Passwords passed to `set_password`, `create_user` and `modify_user` are delivered on
+the runner's stdin and converted inside the script with `$pw = ConvertTo-SecureString
+-AsPlainText -Force ([Console]::In.ReadLine())` (MYT-250, D38), so the plaintext is
+never on the Windows process command line; the `WindowsUserGroupActionResult.command`
+field records only the argv, still sanitised (`"<redacted>"`) as defence in depth.
 
 ---
 
@@ -170,11 +170,10 @@ without leaking it into audit logs, so that credentials remain confidential.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `set_password(name, password)` THE SYSTEM SHALL build
-   a PowerShell script that takes the plaintext via a parameterised `param([string]
-   $Plaintext)`, converts it with `ConvertTo-SecureString -AsPlainText -Force`, and
-   invokes `Set-LocalUser -Name <name> -Password $secure`.  The `$Plaintext`
-   parameter value is passed via the runner's stdin rather than on the command
-   line.
+   a PowerShell script that reads the plaintext from stdin and converts it with
+   `ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine())`, and
+   invokes `Set-LocalUser -Name <name> -Password $pw`.  The password is passed via
+   the runner's stdin rather than on the command line (MYT-250, D38).
 2. WHEN the `WindowsUserGroupActionResult` is constructed THE SYSTEM SHALL set
    `command` to the PowerShell argv *excluding* the plaintext — the `$Plaintext`
    value is never stored in `command`; if any argument appears to contain the

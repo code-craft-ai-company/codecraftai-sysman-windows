@@ -148,8 +148,10 @@ def test_list_disks_invokes_get_disk_and_parses():
         response=RunResult(
             exit_code=0,
             stdout=json.dumps([
-                {"Number": 0, "CanPool": False},
-                {"Number": 1, "CanPool": True},
+                # MYT-650: Get-PhysicalDisk reports DeviceId (a
+                # string), not Number.
+                {"DeviceId": "0", "CanPool": False},
+                {"DeviceId": "1", "CanPool": True},
             ]),
             stderr="",
         ),
@@ -550,8 +552,8 @@ def test_create_pool_invokes_new_storagepool():
     """
         create_pool dispatches ``New-StoragePool -FriendlyName <name>
         -StorageSubSystemFriendlyName 'Windows Storage*' -PhysicalDisks
-        (Get-PhysicalDisk -CanPool $True | Where-Object Number -in
-        @(<numbers>))``.
+        (Get-PhysicalDisk -CanPool $True | Where-Object DeviceId -in
+        @('<number>', ...))`` (MYT-650, D38).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -583,7 +585,7 @@ def test_create_pool_invokes_new_storagepool():
         "-FriendlyName 'primary-pool' "
         "-StorageSubSystemFriendlyName 'Windows Storage*' "
         "-PhysicalDisks (Get-PhysicalDisk -CanPool $True | "
-        "Where-Object Number -in @(1,2))"
+        "Where-Object DeviceId -in @('1','2'))"
     )
     testbase.assert_equal(write_calls[0]["args"][-1], expected_script)
     testbase.assert_equal(write_calls[0]["elevated"], True)
@@ -659,7 +661,7 @@ def test_add_to_pool_invokes_add_physicaldisk():
     expected_script = (
         "Add-PhysicalDisk "
         "-StoragePoolFriendlyName 'primary-pool' "
-        "-PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq 3)"
+        "-PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq '3')"
     )
     testbase.assert_equal(write_calls[0]["args"][-1], expected_script)
     return
@@ -679,7 +681,7 @@ def test_remove_from_pool_invokes_remove_physicaldisk():
         script_substring="Get-PhysicalDisk -StoragePoolFriendlyName ",
         response=RunResult(
             exit_code=0,
-            stdout=json.dumps([{"Number": 3}]),
+            stdout=json.dumps([{"DeviceId": "3"}]),
             stderr="",
         ),
     )
@@ -700,7 +702,7 @@ def test_remove_from_pool_invokes_remove_physicaldisk():
     expected_script = (
         "Remove-PhysicalDisk "
         "-StoragePoolFriendlyName 'primary-pool' "
-        "-PhysicalDisks (Get-PhysicalDisk | Where-Object Number -eq 3) "
+        "-PhysicalDisks (Get-PhysicalDisk | Where-Object DeviceId -eq '3') "
         "-Confirm:$false"
     )
     testbase.assert_equal(write_calls[0]["args"][-1], expected_script)
@@ -920,10 +922,11 @@ def test_disk_number_token_renders_int():
 
 def test_render_disk_number_list_joins_with_commas():
     """
-        ``_render_disk_number_list`` produces ``"1,2,3"``.
+        ``_render_disk_number_list`` produces the ``DeviceId`` string
+        literals ``"'1','2','3'"`` (MYT-650, D38).
     """
     testbase.assert_equal(
-        _render_disk_number_list(disks=["1", "2", "3"]), "1,2,3",
+        _render_disk_number_list(disks=["1", "2", "3"]), "'1','2','3'",
     )
     return
 
@@ -947,4 +950,74 @@ def test_looks_like_drive_letter_detects_single_letter():
     testbase.assert_equal(_looks_like_drive_letter(value="X"), True)
     testbase.assert_equal(_looks_like_drive_letter(value="X:"), True)
     testbase.assert_equal(_looks_like_drive_letter(value="Data"), False)
+    return
+
+
+def test_physical_disk_reads_use_deviceid_and_pool_lookup_by_virtual_disk():
+    """
+        MYT-650 (D38): ``Get-PhysicalDisk`` objects carry the disk
+        number in ``DeviceId`` (no ``Number`` property), so membership
+        reads select and match ``DeviceId``; the virtual-disk pool is
+        looked up with ``Get-StoragePool -VirtualDisk $_``.
+    """
+    runner = _MockCommandRunner()
+    _seed(
+        runner=runner,
+        script_substring="Get-PhysicalDisk -StoragePoolFriendlyName ",
+        response=RunResult(
+            exit_code=0, stdout=json.dumps([{"DeviceId": "3"}]), stderr="",
+        ),
+    )
+    manager = WindowsStorageManager(
+        runner=runner, config=WindowsStorageManagerConfig(elevated=True),
+    )
+    added = manager.add_to_pool(pool_name="primary-pool", disk_id="3")
+    testbase.assert_equal(added.status, WindowsStorageActionStatus.SKIPPED)
+    probe = runner.calls[0]["args"][-1]
+    testbase.assert_equal(
+        probe,
+        "Get-PhysicalDisk -StoragePoolFriendlyName 'primary-pool' "
+        "| Select-Object DeviceId | ConvertTo-Json -Compress -Depth 5",
+    )
+
+    vd_runner = _MockCommandRunner()
+    _seed(
+        runner=vd_runner,
+        script_substring="Get-Volume ",
+        response=RunResult(
+            exit_code=0,
+            stdout=json.dumps([{
+                "DriveLetter": None, "FileSystemLabel": "data",
+                "Size": 10, "SizeRemaining": 5,
+            }]),
+            stderr="",
+        ),
+    )
+    _seed(
+        runner=vd_runner,
+        script_substring="Get-VirtualDisk ",
+        response=RunResult(
+            exit_code=0,
+            stdout=json.dumps([
+                {"FriendlyName": "data", "StoragePool": "primary-pool"},
+            ]),
+            stderr="",
+        ),
+    )
+    vd_manager = WindowsStorageManager(
+        runner=vd_runner, config=WindowsStorageManagerConfig(),
+    )
+    volumes = vd_manager.list_volumes()
+    testbase.assert_equal([v.pool for v in volumes], ["primary-pool"])
+    vd_scripts = [
+        c["args"][-1] for c in vd_runner.calls
+        if c["args"][-1].startswith("Get-VirtualDisk ")
+    ]
+    testbase.assert_equal(len(vd_scripts), 1)
+    testbase.assert_true(
+        "(Get-StoragePool -VirtualDisk $_).FriendlyName" in vd_scripts[0],
+    )
+    testbase.assert_true(
+        "Get-VirtualDiskToStoragePoolName" not in vd_scripts[0],
+    )
     return

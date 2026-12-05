@@ -447,7 +447,8 @@ def test_set_share_permissions_dispatches_grant_and_revoke():
     """
         set_share_permissions dispatches a Grant-SmbShareAccess
         per principal in the read / write / full-access lists and
-        a Revoke-SmbShareAccess per principal in the denied list.
+        (MYT-249, D38) a Block-SmbShareAccess (a real Deny entry) per
+        principal in the denied list.
     """
     runner = _MockCommandRunner()
     runner.default_result = _ok()
@@ -480,6 +481,13 @@ def test_set_share_permissions_dispatches_grant_and_revoke():
             and call["args"][4].startswith("Grant-SmbShareAccess")
         )
     ]
+    block_calls = [
+        call for call in runner.calls
+        if (
+            len(call["args"]) == 5
+            and call["args"][4].startswith("Block-SmbShareAccess")
+        )
+    ]
     revoke_calls = [
         call for call in runner.calls
         if (
@@ -488,7 +496,9 @@ def test_set_share_permissions_dispatches_grant_and_revoke():
         )
     ]
     testbase.assert_equal(len(grant_calls), 3)
-    testbase.assert_equal(len(revoke_calls), 1)
+    testbase.assert_equal(len(block_calls), 1)
+    testbase.assert_true("'DOMAIN\\mallory'" in block_calls[0]["args"][4])
+    testbase.assert_equal(len(revoke_calls), 0)
 
     rights_seen: list = []
     for call in grant_calls:
@@ -953,4 +963,85 @@ def test_user_info_dataclass_shape():
         description="Full",
     )
     testbase.assert_equal(info.username, "DOMAIN\\admin")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_new_smb_share_script_has_one_read_access_parameter():
+    """
+        MYT-249: a read-only share with a read list must not carry
+        ``-ReadAccess`` twice (PowerShell rejects a repeated
+        parameter); the principals are merged into one list.
+    """
+    spec = WindowsSambaShareSpec(
+        name="public",
+        path="D:\\Shares\\Public",
+        read_only=True,
+        read_list=["DOMAIN\\alice", "Everyone"],
+    )
+    rendered = _build_new_smb_share_script(spec=spec)
+    testbase.assert_equal(rendered.count("-ReadAccess"), 1)
+    testbase.assert_true(
+        "-ReadAccess 'Everyone','DOMAIN\\alice'" in rendered,
+    )
+    return
+
+
+def test_compute_acl_change_set_uses_supplied_share_name():
+    """
+        MYT-249: the share name comes from the caller; a share without
+        any existing access record still gets a grant that names it.
+    """
+    acl = WindowsSambaShareAcl(
+        read_users=["DOMAIN\\reader"],
+        write_users=[],
+        full_access_users=[],
+        denied_users=[],
+    )
+    rendered = _compute_acl_change_set(
+        existing=[], acl=acl, share_name="public",
+    )
+    testbase.assert_equal(len(rendered), 1)
+    testbase.assert_true(
+        rendered[0].startswith("Grant-SmbShareAccess -Name 'public' "),
+    )
+    return
+
+
+def test_compute_acl_change_set_revokes_principals_not_requested():
+    """
+        MYT-249 (D38): Allow entries of principals the ACL does not
+        grant (the default ``Everyone: Read``) are revoked after the
+        grants, Deny entries of principals the ACL does not deny are
+        unblocked, and denied users get Block-SmbShareAccess.
+        Account names compare case-insensitively.
+    """
+    existing = [
+        {"Name": "data", "AccountName": "Everyone",
+         "AccessRight": 2, "AccessControlType": 0},
+        {"Name": "data", "AccountName": "corp\\Alice",
+         "AccessRight": "Read", "AccessControlType": "Allow"},
+        {"Name": "data", "AccountName": "CORP\\carol",
+         "AccessRight": "Full", "AccessControlType": "Deny"},
+    ]
+    acl = WindowsSambaShareAcl(
+        read_users=["CORP\\alice"],
+        write_users=[],
+        full_access_users=[],
+        denied_users=["CORP\\bob"],
+    )
+    rendered = _compute_acl_change_set(
+        existing=existing, acl=acl, share_name="data",
+    )
+    testbase.assert_equal(
+        rendered,
+        [
+            "Block-SmbShareAccess -Name 'data' -AccountName 'CORP\\bob' -Force",
+            "Revoke-SmbShareAccess -Name 'data' -AccountName 'Everyone' -Force",
+            "Unblock-SmbShareAccess -Name 'data' -AccountName 'CORP\\carol' -Force",
+        ],
+    )
     return

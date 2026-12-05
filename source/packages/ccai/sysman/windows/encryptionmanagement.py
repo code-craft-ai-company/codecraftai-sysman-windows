@@ -45,17 +45,15 @@
     PowerShell 7+.
 
     Password / passphrase handling:
-        Plaintext passwords appear inside the PowerShell scriptblock
-        passed to ``-Command`` (wrapped in
-        ``ConvertTo-SecureString -AsPlainText -Force '<pw>'``).  The
-        argv recorded on the result is sanitised: every
-        ``ConvertTo-SecureString -AsPlainText -Force '...'`` literal
-        password value is replaced with the literal ``"<redacted>"``
-        before the argv is captured on
-        :class:`WindowsEncryptionActionResult`, so the plaintext
-        password never leaks into audit captures.  This mirrors the
-        :mod:`ccai.sysman.windows.usergroupmanagement` redaction
-        contract.
+        Plaintext passwords never appear on the argv (MYT-250, D38).
+        The scriptblock reads the password from the runner's ``stdin``
+        channel as ``ConvertTo-SecureString -AsPlainText -Force
+        ([Console]::In.ReadLine())`` and the plaintext is passed as the
+        runner's ``stdin`` payload (the same route as
+        :mod:`ccai.sysman.windows.certificateissuance`).  The recorded
+        argv is still passed through the ``<redacted>`` sanitiser as a
+        defence in depth.  This mirrors
+        :mod:`ccai.sysman.windows.usergroupmanagement`.
 
     Destructive operations:
         ``disable_encryption`` is destructive on encrypted volumes
@@ -79,6 +77,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -95,6 +94,15 @@ _PS_COMMAND = "-Command"
 # Sentinel placed into the recorded argv anywhere a password value
 # would otherwise appear.
 _REDACTED = "<redacted>"
+
+# Prelude that reads the plaintext password from the runner's stdin
+# channel (MYT-250, D38) so it never appears on the powershell.exe
+# command line.  ``[Console]::In`` is the process's standard input
+# (.NET ``System.Console.In``); the runner feeds the password there.
+_STDIN_SECURE_STRING_PRELUDE = (
+    "$pw = ConvertTo-SecureString -AsPlainText -Force "
+    "([Console]::In.ReadLine()); "
+)
 
 
 # Sentinel placed into the recorded ``detail`` field when the
@@ -339,7 +347,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
         :returns: The escaped text suitable for embedding between
                   single quotes in a PowerShell scriptblock.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -543,10 +551,9 @@ class WindowsEncryptionManager(BaseFeatureManager):
             (probed via ``Get-BitLockerVolume``), the operation
             returns ``SKIPPED``.
 
-            The recorded ``command`` field on the returned result has
-            every embedded plaintext password replaced with
-            ``"<redacted>"`` so the password never leaks into audit
-            captures.
+            The password is delivered on the runner's ``stdin`` and
+            read with ``[Console]::In.ReadLine()``; it never appears on
+            the argv or in the recorded ``command`` field.
 
             :param volume: Mount point (drive letter, e.g. ``"C:"``).
             :param spec: The :class:`WindowsEncryptionSpec`.
@@ -588,6 +595,7 @@ class WindowsEncryptionManager(BaseFeatureManager):
             recorded_command=recorded_command,
             volume=volume,
             requires_reboot=True,
+            stdin=spec.passphrase,
         )
         return rtnval
 
@@ -688,8 +696,8 @@ class WindowsEncryptionManager(BaseFeatureManager):
             the BitLocker analogue of the LUKS "last-key safety
             rail".
 
-            The recorded ``command`` field has the new password
-            redacted via :func:`_sanitise_script_passwords`.
+            The new password is delivered on the runner's ``stdin``;
+            it never appears on the argv.
 
             :param volume: Mount point (drive letter, e.g. ``"C:"``).
             :param new_passphrase: The replacement password.
@@ -719,6 +727,7 @@ class WindowsEncryptionManager(BaseFeatureManager):
             recorded_command=recorded_command,
             volume=volume,
             requires_reboot=False,
+            stdin=new_passphrase,
         )
         return rtnval
 
@@ -795,8 +804,8 @@ class WindowsEncryptionManager(BaseFeatureManager):
             via ``Get-BitLockerVolume``'s ``LockStatus`` field), the
             operation returns ``SKIPPED``.
 
-            The recorded ``command`` field has the password redacted
-            via :func:`_sanitise_script_passwords`.
+            The password is delivered on the runner's ``stdin``; it
+            never appears on the argv.
 
             :param volume: Mount point (drive letter, e.g. ``"C:"``).
             :param passphrase: Plaintext password.
@@ -837,6 +846,7 @@ class WindowsEncryptionManager(BaseFeatureManager):
             recorded_command=recorded_command,
             volume=volume,
             requires_reboot=False,
+            stdin=passphrase,
         )
         return rtnval
 
@@ -913,6 +923,23 @@ class WindowsEncryptionManager(BaseFeatureManager):
         """
             Build the PowerShell scriptblock for ``enable_encryption``.
 
+            ``Enable-BitLocker`` accepts exactly ONE key protector per
+            call (each ``-...Protector`` switch is its own parameter
+            set).  When the spec asks for a password AND a recovery
+            password, the recovery-password protector is therefore
+            added first with ``Add-BitLockerKeyProtector`` and the
+            volume is then enabled with the password protector; with
+            ``$ErrorActionPreference = 'Stop'`` a failure to add the
+            recovery protector stops the script before encryption
+            starts.
+
+            The statement that creates the recovery-password protector
+            runs with ``-WarningAction SilentlyContinue`` (and, for
+            ``Add-BitLockerKeyProtector``, ``| Out-Null``): the cmdlet
+            otherwise prints the generated numerical recovery password
+            in a warning, which would end up in the captured output.
+            ``backup_recovery_key`` is the verb that retrieves it.
+
             :param volume: Mount point.
             :param spec: The encryption spec.
             :param cipher: Resolved cipher token.
@@ -928,14 +955,26 @@ class WindowsEncryptionManager(BaseFeatureManager):
             "Enable-BitLocker -MountPoint '{}'".format(escaped_volume),
             "-EncryptionMethod {}".format(escaped_cipher),
         ]
-        if spec.passphrase is not None:
-            escaped_pw = _ps_escape_single_quoted(value=spec.passphrase)
-            password_prelude = (
-                "$pw = ConvertTo-SecureString -AsPlainText -Force '{}'; "
-            ).format(escaped_pw)
+        has_passphrase = spec.passphrase is not None
+        wants_recovery = bool(spec.recovery_key_protector)
+
+        if has_passphrase:
+            password_prelude = _STDIN_SECURE_STRING_PRELUDE
             enable_fragments.append("-PasswordProtector -Password $pw")
-        if spec.recovery_key_protector:
+
+        if has_passphrase and wants_recovery:
+            # Two protectors: one per cmdlet call.
+            statements.append("$ErrorActionPreference = 'Stop'")
+            statements.append(
+                (
+                    "Add-BitLockerKeyProtector -MountPoint '{}' "
+                    "-RecoveryPasswordProtector "
+                    "-WarningAction SilentlyContinue | Out-Null"
+                ).format(escaped_volume),
+            )
+        elif wants_recovery:
             enable_fragments.append("-RecoveryPasswordProtector")
+            enable_fragments.append("-WarningAction SilentlyContinue")
         enable_fragments.append("-SkipHardwareTest")
 
         statements.append(password_prelude + " ".join(enable_fragments))
@@ -951,22 +990,30 @@ class WindowsEncryptionManager(BaseFeatureManager):
         """
             Build the PowerShell scriptblock for ``rotate_key``.
 
+            The script runs with ``$ErrorActionPreference = 'Stop'``:
+            in PowerShell a failing cmdlet otherwise only ends its own
+            statement, so a rejected new password (policy, FIPS mode,
+            group policy) would be followed by the removal of the OLD
+            protector and the volume would be left with neither.  With
+            ``Stop`` the script ends, non-zero, at the failed
+            ``Add-BitLockerKeyProtector`` and the old protector stays.
+
             :param volume: Mount point.
             :param new_passphrase: The replacement password.
 
             :returns: The scriptblock text.
         """
         escaped_volume = _ps_escape_single_quoted(value=volume)
-        escaped_pw = _ps_escape_single_quoted(value=new_passphrase)
         rtnval = (
-            "$pw = ConvertTo-SecureString -AsPlainText -Force '{pw}'; "
-            "$old = (Get-BitLockerVolume -MountPoint '{vol}').KeyProtector "
+            "$ErrorActionPreference = 'Stop'; "
+            + _STDIN_SECURE_STRING_PRELUDE
+            + "$old = (Get-BitLockerVolume -MountPoint '{vol}').KeyProtector "
             "| Where-Object KeyProtectorType -eq 'Password'; "
             "Add-BitLockerKeyProtector -MountPoint '{vol}' "
             "-PasswordProtector -Password $pw; "
             "if ($old) {{ Remove-BitLockerKeyProtector -MountPoint '{vol}' "
             "-KeyProtectorId $old.KeyProtectorId }}"
-        ).format(pw=escaped_pw, vol=escaped_volume)
+        ).format(vol=escaped_volume)
         return rtnval
 
     def _build_backup_script(
@@ -1011,11 +1058,10 @@ class WindowsEncryptionManager(BaseFeatureManager):
             :returns: The scriptblock text.
         """
         escaped_volume = _ps_escape_single_quoted(value=volume)
-        escaped_pw = _ps_escape_single_quoted(value=passphrase)
         rtnval = (
-            "$pw = ConvertTo-SecureString -AsPlainText -Force '{pw}'; "
-            "Unlock-BitLocker -MountPoint '{vol}' -Password $pw"
-        ).format(pw=escaped_pw, vol=escaped_volume)
+            _STDIN_SECURE_STRING_PRELUDE
+            + "Unlock-BitLocker -MountPoint '{vol}' -Password $pw"
+        ).format(vol=escaped_volume)
         return rtnval
 
     def _is_encrypted(self, *, volume: str) -> bool:
@@ -1078,16 +1124,18 @@ class WindowsEncryptionManager(BaseFeatureManager):
         volume: Optional[str] = None,
         requires_reboot: bool = False,
         detail: Optional[str] = None,
+        stdin: Optional[str] = None,
     ) -> WindowsEncryptionActionResult:
         """
             Dispatch the ``full_command`` through the runner and
             wrap the result so that the recorded ``command`` field
-            carries the redacted argv rather than the plaintext-
-            password argv.
+            carries the sanitised argv.  ``stdin`` is the plaintext
+            password read by the scriptblock's stdin prelude (never
+            on the argv).
         """
         run_elevated = self._config.elevated
         run_result = self._runner.run(
-            list(full_command), elevated=run_elevated, stdin=None,
+            list(full_command), elevated=run_elevated, stdin=stdin,
         )
         if run_result.exit_code == 0:
             mapped_status = WindowsEncryptionActionStatus.SUCCESS

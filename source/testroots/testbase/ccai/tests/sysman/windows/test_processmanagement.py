@@ -593,3 +593,57 @@ def test_reads_never_elevate():
 
     testbase.assert_equal(len(elevated_calls), 0)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_start_process_escapes_executable_and_working_dir():
+    """
+        MYT-013: the executable and the working directory are escaped
+        before they are placed between single quotes.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok(stdout=json.dumps({"Id": 4242}))
+    spec = WindowsProcessSpec(
+        executable="C:\\tools\\it's.exe",
+        args=[],
+        working_dir="C:\\Users\\O'Brien",
+    )
+    manager = WindowsProcessManager(
+        runner, WindowsProcessManagerConfig(),
+    )
+    result = manager.start_process(spec=spec)
+    script = result.command[-1]
+    testbase.assert_true("-FilePath 'C:\\tools\\it''s.exe'" in script)
+    testbase.assert_true(
+        "-WorkingDirectory 'C:\\Users\\O''Brien'" in script,
+    )
+    return
+
+
+def test_start_process_quotes_argument_with_space():
+    """
+        MYT-494: Start-Process joins -ArgumentList with spaces and adds
+        no quoting, so an argument with a space is quoted for the
+        Windows command line (the double quote is spelled [char]34);
+        plain arguments are passed as before.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok(stdout=json.dumps({"Id": 4243}))
+    spec = WindowsProcessSpec(
+        executable="C:\\tools\\backup.exe",
+        args=["--target", "D:\\My Backups"],
+    )
+    manager = WindowsProcessManager(
+        runner, WindowsProcessManagerConfig(),
+    )
+    result = manager.start_process(spec=spec)
+    script = result.command[-1]
+    testbase.assert_true(
+        "-ArgumentList @('--target',"
+        "('' + [char]34 + 'D:\\My Backups' + [char]34 + ''))" in script,
+    )
+    testbase.assert_true('"' not in script)
+    return

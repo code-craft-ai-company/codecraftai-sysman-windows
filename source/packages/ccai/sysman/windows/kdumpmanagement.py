@@ -66,6 +66,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 _DEFAULT_POWERSHELL = "powershell.exe"
@@ -295,7 +296,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
 
         :returns: The escaped text.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 
@@ -390,6 +391,32 @@ class WindowsKdumpManager(BaseFeatureManager):
     result_class = WindowsKdumpActionResult
     status_class = WindowsKdumpActionStatus
     feature_name = "kdump-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsKdumpManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsKdumpManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsKdumpManagerConfig()
+        elif not isinstance(config, WindowsKdumpManagerConfig):
+            config = WindowsKdumpManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
 
     # ------------------------------------------------------------------
     # Write verbs

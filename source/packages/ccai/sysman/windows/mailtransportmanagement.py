@@ -76,6 +76,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -317,6 +318,32 @@ class WindowsMailTransportManager(BaseFeatureManager):
     result_class = WindowsMtaActionResult
     status_class = WindowsMtaActionStatus
     feature_name = "mail-transport-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[WindowsMtaManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every
+                           dispatch.
+            :param config: Manager configuration.  Defaults to a
+                           fresh :class:`WindowsMtaManagerConfig`.
+                           A plain :class:`FeatureConfig` is widened
+                           to one (its ``dry_run`` / ``elevated``
+                           values are kept) so that every
+                           feature-specific setting has its default.
+        """
+        if config is None:
+            config = WindowsMtaManagerConfig()
+        elif not isinstance(config, WindowsMtaManagerConfig):
+            config = WindowsMtaManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs
@@ -681,7 +708,7 @@ class WindowsMailTransportManager(BaseFeatureManager):
             return failed
 
         script = "Restart-Service -Name '{}' -Force".format(
-            self._typed_config().iis_smtp_service_name,
+            _ps_escape(text=self._typed_config().iis_smtp_service_name),
         )
         command = self._build_powershell_argv(script=script)
 
@@ -1001,7 +1028,7 @@ def _ps_escape(*, text: str) -> str:
 
         :returns: The escaped string.
     """
-    rtnval = text.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=text)
     return rtnval
 
 

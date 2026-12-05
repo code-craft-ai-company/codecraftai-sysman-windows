@@ -150,8 +150,11 @@ on Windows even though SCM has no mask primitive.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator calls `mask_service(name, scope)` THE SYSTEM SHALL invoke
-   `Set-Service -Name <name> -StartupType Disabled` AND SHALL populate
+1. WHEN the coordinator calls `mask_service(name, scope)` THE SYSTEM SHALL record
+   the service's current start type (a string value named after the service under
+   `HKLM:\SOFTWARE\CodeCraftAI\SysMan\MaskedServices`; MYT-810, D38) and then
+   invoke `Set-Service -Name <name> -StartupType Disabled`, in one script, AND SHALL
+   populate
    `message="Windows has no mask primitive; aliased to disable"`.
 2. WHEN the current `enabled_state` is `"masked"` (i.e., `Disabled` — the two are
    conflated on Windows) THE SYSTEM SHALL return `status=SKIPPED`.
@@ -170,7 +173,10 @@ on Windows even though SCM has no mask primitive.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `unmask_service(name, scope)` THE SYSTEM SHALL invoke
-   `Set-Service -Name <name> -StartupType Automatic` AND SHALL populate
+   `Set-Service -Name <name> -StartupType <type>`, where `<type>` is the start type
+   recorded by `mask_service` when it is `Automatic` or `Manual` and `Manual`
+   otherwise (or with no record), and SHALL delete the record (MYT-810, D38), AND
+   SHALL populate
    `message="Windows has no mask primitive; aliased to enable"`.
 2. WHEN the current `enabled_state` is already `"enabled"` THE SYSTEM SHALL return
    `status=SKIPPED`.

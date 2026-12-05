@@ -39,6 +39,7 @@ from enum import Enum
 from typing import Any, Callable, Optional
 
 from ccai.interfaces.icommandrunner import ICommandRunner
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 __all__ = [
@@ -1033,7 +1034,7 @@ def _ps_escape_single_quoted(*, value: str) -> str:
         quotes.  PowerShell escapes a literal single quote by
         doubling it.
     """
-    rtnval = value.replace("'", "''")
+    rtnval = ps_escape_single_quoted(value=value)
     return rtnval
 
 

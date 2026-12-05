@@ -268,12 +268,12 @@ by doubling (handled by `_ps_escape_single_quoted`).
 
 | Operation | PowerShell scriptblock |
 |---|---|
-| Enable encryption (with password + recovery) | `$pw = ConvertTo-SecureString -AsPlainText -Force '<pw>'; Enable-BitLocker -MountPoint 'C:' -EncryptionMethod XtsAes256 -PasswordProtector -Password $pw -RecoveryPasswordProtector -SkipHardwareTest` |
+| Enable encryption (with password + recovery) | `$pw = ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine()); Enable-BitLocker -MountPoint 'C:' -EncryptionMethod XtsAes256 -PasswordProtector -Password $pw -RecoveryPasswordProtector -SkipHardwareTest` |
 | Enable encryption (no password) | `Enable-BitLocker -MountPoint 'C:' -EncryptionMethod XtsAes256 -RecoveryPasswordProtector -SkipHardwareTest` |
 | Disable encryption | `Disable-BitLocker -MountPoint 'C:'` |
-| Rotate key (add then remove) | `$pw = ConvertTo-SecureString -AsPlainText -Force '<pw>'; $old = (Get-BitLockerVolume -MountPoint 'C:').KeyProtector \| Where-Object KeyProtectorType -eq 'Password'; Add-BitLockerKeyProtector -MountPoint 'C:' -PasswordProtector -Password $pw; if ($old) { Remove-BitLockerKeyProtector -MountPoint 'C:' -KeyProtectorId $old.KeyProtectorId }` |
+| Rotate key (add then remove) | `$pw = ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine()); $old = (Get-BitLockerVolume -MountPoint 'C:').KeyProtector \| Where-Object KeyProtectorType -eq 'Password'; Add-BitLockerKeyProtector -MountPoint 'C:' -PasswordProtector -Password $pw; if ($old) { Remove-BitLockerKeyProtector -MountPoint 'C:' -KeyProtectorId $old.KeyProtectorId }` |
 | Backup recovery key to file | `$rk = (Get-BitLockerVolume -MountPoint 'C:').KeyProtector \| Where-Object KeyProtectorType -eq 'RecoveryPassword' \| Select-Object -First 1; if ($rk) { Set-Content -Path 'C:\BitLockerKeys\C-recovery.txt' -Value $rk.RecoveryPassword -Encoding UTF8 } else { Write-Error 'No RecoveryPassword protector present.' }` |
-| Unlock volume | `$pw = ConvertTo-SecureString -AsPlainText -Force '<pw>'; Unlock-BitLocker -MountPoint 'C:' -Password $pw` |
+| Unlock volume | `$pw = ConvertTo-SecureString -AsPlainText -Force ([Console]::In.ReadLine()); Unlock-BitLocker -MountPoint 'C:' -Password $pw` |
 
 `-SkipHardwareTest` is always passed to `Enable-BitLocker` so the
 cmdlet does not request a reboot for the BitLocker hardware
@@ -459,7 +459,9 @@ its native CLI does NOT accept passphrase bytes on stdin.
 `Enable-BitLocker -Password` and `Unlock-BitLocker -Password`
 require a `[SecureString]` value, which in PowerShell is
 constructed only by an in-process call such as
-`ConvertTo-SecureString -AsPlainText -Force '<pw>'`.  The manager
+`ConvertTo-SecureString -AsPlainText -Force '<pw>'` (before MYT-250;
+since D38 the password is read from stdin with `[Console]::In.ReadLine()`
+and never embedded, so the sanitiser is defence in depth).  The manager
 therefore embeds the plaintext password as a single-quoted literal
 INSIDE the PowerShell scriptblock that `-Command` consumes.
 

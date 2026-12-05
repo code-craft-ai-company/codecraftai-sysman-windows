@@ -88,24 +88,24 @@ that access aligns deterministically with the desired posture.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `set_acl(path, acl_spec)` THE SYSTEM
-   SHALL first invoke `icacls '<path>' /reset` to clear all explicit
-   ACEs, then invoke
-   `icacls '<path>' /grant:r '<principal>:<rights>'` (or
-   `/deny '<principal>:<rights>'`) per ACE in `acl_spec`.
+   SHALL apply the whole ACL in ONE PowerShell script ending in a
+   single `Set-Acl -LiteralPath '<path>' -AclObject $acl` (MYT-644,
+   D38): the `Get-Acl` descriptor has inheritance re-enabled and its
+   explicit rules removed (the state `icacls /reset` produced), then
+   one `FileSystemAccessRule` per ACE in `acl_spec` is added.
 2. WHEN the parsed current ACL is tuple-equal to `acl_spec` (on the
    explicit, non-inherited ACEs) THE SYSTEM SHALL return
-   `status=SKIPPED` without invoking either `icacls` step.
+   `status=SKIPPED` without invoking the write.
 3. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`
    without invoking the runner at all and SHALL populate the
    would-have-been argv on `command`.
-4. WHEN the runner reports a non-zero exit on either step THE
+4. WHEN the runner reports a non-zero exit on the write THE
    SYSTEM SHALL return `status=FAILED` with `exit_code`, `stdout`,
    `stderr`, and `command` populated.
 5. WHEN `elevated=True` is configured THE SYSTEM SHALL pass
-   `elevated=True` to the runner for every `icacls` step.
-6. WHEN a per-ACE write step fails THE SYSTEM SHALL short-circuit
-   and return that step's `FAILED` result; subsequent ACEs SHALL
-   NOT be dispatched.
+   `elevated=True` to the runner for the write.
+6. WHEN the write fails THE SYSTEM SHALL return its `FAILED` result;
+   the previous ACL stays in place (nothing is half-applied).
 7. WHEN `acl_spec` carries a rights token outside the canonical
    `[FileSystemRights]` vocabulary THE SYSTEM SHALL return
    `status=FAILED` with a descriptive `message` BEFORE invoking

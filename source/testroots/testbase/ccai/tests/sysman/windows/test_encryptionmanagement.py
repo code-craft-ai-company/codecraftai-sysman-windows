@@ -581,9 +581,9 @@ def test_unlock_volume_skipped_when_unlocked():
 
 def test_passphrase_redacted_in_recorded_command():
     """
-        Plaintext passwords inside the dispatched scriptblock are
-        replaced with ``<redacted>`` in the recorded ``command``
-        field on the result.
+        MYT-250 (D38): the plaintext password is neither in the
+        recorded ``command`` field nor in the argv sent to the runner;
+        it travels on the runner's stdin.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -611,7 +611,49 @@ def test_passphrase_redacted_in_recorded_command():
 
     recorded_script = result.command[-1]
     testbase.assert_true("super-secret-string" not in recorded_script)
-    testbase.assert_true("<redacted>" in recorded_script)
+    enable_calls = [
+        c for c in runner.calls if "Enable-BitLocker" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(enable_calls), 1)
+    testbase.assert_true(
+        "super-secret-string" not in enable_calls[0]["args"][-1],
+    )
+    testbase.assert_true(
+        "([Console]::In.ReadLine())" in enable_calls[0]["args"][-1],
+    )
+    testbase.assert_equal(enable_calls[0]["stdin"], "super-secret-string")
+    return
+
+
+def test_rotate_and_unlock_send_passphrase_on_stdin_only():
+    """
+        MYT-250 (D38): rotate_key and unlock_volume read the password
+        from stdin; the argv handed to the runner never carries it.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsEncryptionManager(
+        runner=runner,
+        config=WindowsEncryptionManagerConfig(),
+    )
+    manager.rotate_key(volume=_VOLUME, new_passphrase="rotate-secret")
+    manager.unlock_volume(volume=_VOLUME, passphrase="unlock-secret")
+
+    rotate_calls = [
+        c for c in runner.calls
+        if "Add-BitLockerKeyProtector" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(rotate_calls), 1)
+    testbase.assert_true("rotate-secret" not in rotate_calls[0]["args"][-1])
+    testbase.assert_equal(rotate_calls[0]["stdin"], "rotate-secret")
+
+    unlock_calls = [
+        c for c in runner.calls if "Unlock-BitLocker" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(unlock_calls), 1)
+    testbase.assert_true("unlock-secret" not in unlock_calls[0]["args"][-1])
+    testbase.assert_equal(unlock_calls[0]["stdin"], "unlock-secret")
     return
 
 
@@ -778,4 +820,89 @@ def test_sanitise_script_passwords_redacts_literal():
     sanitised = _sanitise_script_passwords(script=script)
     testbase.assert_true("hunter2" not in sanitised)
     testbase.assert_true("<redacted>" in sanitised)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_enable_encryption_uses_one_protector_per_cmdlet():
+    """
+        MYT-198: Enable-BitLocker accepts one key protector per call.
+        With a password AND a recovery password requested, the
+        recovery protector is added first with
+        Add-BitLockerKeyProtector and Enable-BitLocker carries only
+        the password protector; the script stops on the first error.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_status_record(
+        runner=runner,
+        volume=_VOLUME,
+        record={
+            "MountPoint": "C:",
+            "ProtectionStatus": "Off",
+            "VolumeStatus": "FullyDecrypted",
+            "EncryptionPercentage": 0,
+            "LockStatus": "Unlocked",
+            "EncryptionMethod": "None",
+            "KeyProtector": [],
+        },
+    )
+    manager = WindowsEncryptionManager(
+        runner=runner,
+        config=WindowsEncryptionManagerConfig(),
+    )
+    spec = WindowsEncryptionSpec(
+        passphrase="hunter2", recovery_key_protector=True,
+    )
+    manager.enable_encryption(volume=_VOLUME, spec=spec)
+
+    write_calls = [
+        c for c in runner.calls
+        if "Enable-BitLocker" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    add_at = script.find(
+        "Add-BitLockerKeyProtector -MountPoint 'C:' "
+        "-RecoveryPasswordProtector",
+    )
+    enable_at = script.find("Enable-BitLocker -MountPoint 'C:'")
+    testbase.assert_true(0 <= add_at < enable_at)
+    enable_statement = script[enable_at:]
+    testbase.assert_true("-PasswordProtector -Password $pw" in enable_statement)
+    testbase.assert_true("-RecoveryPasswordProtector" not in enable_statement)
+    testbase.assert_equal(script.count("-RecoveryPasswordProtector"), 1)
+    return
+
+
+def test_rotate_key_stops_on_first_error():
+    """
+        MYT-199: the rotate script runs with
+        ``$ErrorActionPreference = 'Stop'`` so that a rejected new
+        password ends the script before the old protector is removed.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = WindowsEncryptionManager(
+        runner=runner,
+        config=WindowsEncryptionManagerConfig(),
+    )
+    manager.rotate_key(volume=_VOLUME, new_passphrase="new-secret")
+    write_calls = [
+        c for c in runner.calls
+        if "Add-BitLockerKeyProtector" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    testbase.assert_true(
+        script.find("Add-BitLockerKeyProtector")
+        < script.find("Remove-BitLockerKeyProtector"),
+    )
     return

@@ -30,13 +30,16 @@
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
     | ``delete_backup_job`` | ``Remove-Item -Path '<job-path>'``               | same                                 | same                                       |
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
-    | ``run_backup_now``    | ``wbadmin start backup -backupTarget:<dst>``     | ``Robocopy <src> <dst> /MIR``        | ``restic --repo <dst> --password-file=- ``|
+    | ``run_backup_now``    | ``wbadmin start backup -backupTarget:<dst>``     | ``Robocopy <src> <dst> /MIR``        | ``restic --repo <dst>`` (``RESTIC_PASSWORD``|
     |                       | ``-include:<paths> -allCritical -quiet``         |                                      | ``backup <paths>``                         |
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
     | ``list_backups``      | ``Get-ChildItem`` +                              | ``Get-ChildItem``                    | ``Get-ChildItem``                          |
     |                       | ``wbadmin get versions``                         |                                      |                                            |
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
-    | ``restore_from_backup``| ``wbadmin start recovery -version:<id>``        | ``Robocopy <dst> <target> /MIR``     | ``restic restore latest --target <target>``|
+    | ``restore_from_backup``| ``wbadmin start recovery -version:<version>``   | ``Robocopy <dst> <target> /MIR``     | ``restic restore latest --target <target>``|
+    |                       | ``-itemType:File -items:<sources>``              |                                      |                                            |
+    |                       | ``-recoveryTarget:<target> -recursive``          |                                      |                                            |
+    |                       | (latest of ``wbadmin get versions`` by default)  |                                      |                                            |
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
     | ``verify_backup``     | ``wbadmin get items -version:<id>``              | ``Robocopy <src> <dst> /L /MIR``     | ``restic check``                           |
     +-----------------------+--------------------------------------------------+--------------------------------------+--------------------------------------------+
@@ -57,14 +60,19 @@
         triggers.  Schedule wiring is delegated to the
         ``scheduled-tasks`` feature.
 
-    Encryption passphrase handling:
+    Encryption passphrase handling (MYT-645, D38):
         When the spec carries an ``encryption_passphrase`` and
-        the backend is ``RESTIC``, the passphrase is delivered
-        via the runner's stdin channel and the argv carries
-        ``--password-file=-`` (the Windows-flavoured equivalent
-        of ``--password-file=/dev/stdin``).  The persisted
-        on-disk spec replaces the passphrase with the sentinel
-        ``"***REDACTED***"``.
+        the backend is ``RESTIC``, the passphrase is delivered in
+        the child environment as ``RESTIC_PASSWORD`` (the runner's
+        ``env=`` channel; restic documents ``RESTIC_PASSWORD`` as a
+        password source), never on the argv.  restic has no
+        ``--password-file=-`` stdin convention.  A runner whose
+        persistence aspect is configured with ``log_environment``
+        records that environment; do not enable it for backup jobs.
+        A local runner configured with
+        ``merge_env_with_process=False`` would pass ONLY this
+        variable.  The persisted on-disk spec replaces the
+        passphrase with the sentinel ``"***REDACTED***"``.
 
     Idempotency:
         * ``create_backup_job``: returns ``SKIPPED`` when the
@@ -85,9 +93,11 @@
 """
 
 import json
+import ntpath
 import os
+import re
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
@@ -97,6 +107,7 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.windows.powershellescaping import ps_escape_single_quoted
 
 
 # ----------------------------------------------------------------------
@@ -115,6 +126,31 @@ _REDACTION_SENTINEL = "***REDACTED***"
 _MODE_RUN = "run"
 _MODE_RESTORE = "restore"
 _MODE_VERIFY = "verify"
+
+# wbadmin version identifier, as ``wbadmin start recovery -version``
+# documents it: ``MM/DD/YYYY-HH:MM`` (MYT-488).
+_WBADMIN_VERSION_PATTERN = re.compile(r"[0-9]{2}/[0-9]{2}/[0-9]{4}-[0-9]{2}:[0-9]{2}")
+
+# Environment variable restic reads the repository password from
+# (MYT-645; restic documents RESTIC_PASSWORD as a password source).
+_RESTIC_PASSWORD_ENV = "RESTIC_PASSWORD"
+
+# A job id becomes a file name under ``job_dir`` and is interpolated
+# into PowerShell scripts, so it is restricted to a strict identifier:
+# no path separators (``..\`` traversal out of ``job_dir``), no quotes.
+_JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]*")
+
+# Robocopy reports success-with-information through exit codes 0-7; any
+# value >= 8 means at least one failure.  A negative code is never a
+# Robocopy result: the runners use -1 for "timed out" and for "elevation
+# refused".
+_ROBOCOPY_MAX_SUCCESS_EXIT_CODE = 7
+
+# Seed for ``$LASTEXITCODE`` before each Robocopy invocation.  When the
+# executable cannot be started PowerShell leaves ``$LASTEXITCODE``
+# untouched, so the seed (Robocopy's own "fatal error" value) is what
+# the script reports instead of a stale success code.
+_ROBOCOPY_NOT_RUN_EXIT_CODE = 16
 
 
 WindowsBackupActionStatus = ActionStatus
@@ -169,10 +205,20 @@ class WindowsBackupManagerConfig(FeatureConfig):
                                       ``"powershell.exe"``;
                                       override to ``"pwsh.exe"``
                                       to target PowerShell 7+.
+        :param encryption_passphrase: Repository passphrase used by
+                                      the ``RESTIC`` backend at run
+                                      time when the verb is not given
+                                      one explicitly.  The persisted
+                                      job spec never carries the
+                                      passphrase (it is redacted), so
+                                      it must be supplied here or on
+                                      the verb.  Excluded from
+                                      ``repr``.
     """
     default_kind: WindowsBackupKind = WindowsBackupKind.WBADMIN
     job_dir: str = _DEFAULT_JOB_DIR
     powershell_executable: str = _POWERSHELL
+    encryption_passphrase: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -412,6 +458,10 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsBackupActionResult`.
         """
+        if not _job_id_is_valid(job_id=spec.id):
+            invalid = self._build_invalid_job_id_result(job_id=spec.id)
+            return invalid
+
         cfg = self._typed_config()
         job_path = _job_path(job_dir=cfg.job_dir, job_id=spec.id)
         new_payload = _serialise_spec(spec=spec)
@@ -471,6 +521,10 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
 
             :returns: The :class:`WindowsBackupActionResult`.
         """
+        if not _job_id_is_valid(job_id=job_id):
+            invalid = self._build_invalid_job_id_result(job_id=job_id)
+            return invalid
+
         cfg = self._typed_config()
         job_path = _job_path(job_dir=cfg.job_dir, job_id=job_id)
         rm_script = _build_remove_item_script(path=job_path)
@@ -511,11 +565,20 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
     def run_backup_now(
         self,
         job_id: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
     ) -> WindowsBackupActionResult:
         """
             Dispatch a backup run for an already-persisted job.
 
             :param job_id: The job identifier to run.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job.  The
+                                          persisted spec only holds a
+                                          redaction sentinel, so the
+                                          passphrase is supplied here or
+                                          through
+                                          ``config.encryption_passphrase``.
 
             :returns: The :class:`WindowsBackupActionResult`.
         """
@@ -523,6 +586,7 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             mode=_MODE_RUN,
             target=None,
+            encryption_passphrase=encryption_passphrase,
         )
         return rtnval
 
@@ -530,30 +594,71 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
         self,
         job_id: str,
         target: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
+        version: Optional[str] = None,
     ) -> WindowsBackupActionResult:
         """
             Restore from a previously-taken backup.
 
+            For a ``WBADMIN`` job (MYT-488, D38) the restore runs
+            ``wbadmin start recovery -version:<version>
+            -itemType:File -items:<the job's source paths>
+            -backupTarget:<the job's destination> -machine:<this host>
+            -recoveryTarget:<target> -recursive -quiet``.  Without
+            ``version`` the script first resolves the latest version
+            identifier reported by ``wbadmin get versions
+            -backupTarget:<destination>`` (newest by its
+            ``MM/DD/YYYY-HH:MM`` value) and fails with exit 2 when
+            there is none.
+
             :param job_id: The job identifier to restore from.
             :param target: The on-disk target / restore root.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job; see
+                                          :meth:`run_backup_now`.
+            :param version: Optional ``wbadmin`` version identifier
+                            (``MM/DD/YYYY-HH:MM``) to restore; only
+                            used for ``WBADMIN`` jobs.  ``None`` (the
+                            default) restores the latest version.
 
             :returns: The :class:`WindowsBackupActionResult`.
         """
+        if version is not None and _WBADMIN_VERSION_PATTERN.fullmatch(version) is None:
+            invalid = self._build_result(
+                status=WindowsBackupActionStatus.FAILED,
+                job_id=job_id,
+                target_path=target,
+                command=[],
+                detail="invalid wbadmin version identifier",
+                stderr=(
+                    "version must have the wbadmin form MM/DD/YYYY-HH:MM; "
+                    "got {!r}".format(version)
+                ),
+            )
+            return invalid
         rtnval = self._dispatch_backend_verb(
             job_id=job_id,
             mode=_MODE_RESTORE,
             target=target,
+            encryption_passphrase=encryption_passphrase,
+            version=version,
         )
         return rtnval
 
     def verify_backup(
         self,
         job_id: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
     ) -> WindowsBackupActionResult:
         """
             Verify a backup's integrity.
 
             :param job_id: The job identifier to verify.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job; see
+                                          :meth:`run_backup_now`.
 
             :returns: The :class:`WindowsBackupActionResult`.
         """
@@ -561,6 +666,7 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             mode=_MODE_VERIFY,
             target=None,
+            encryption_passphrase=encryption_passphrase,
         )
         return rtnval
 
@@ -676,6 +782,10 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             :raises WindowsBackupNotFoundError: When the spec is
                                                 absent.
         """
+        if not _job_id_is_valid(job_id=job_id):
+            # The manager never persists a spec under such a name.
+            raise WindowsBackupNotFoundError(job_id=job_id)
+
         cfg = self._typed_config()
         spec_path = _job_path(job_dir=cfg.job_dir, job_id=job_id)
         text = self._read_spec_text(path=spec_path)
@@ -702,11 +812,27 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
         job_id: str,
         mode: str,
         target: Optional[str],
+        encryption_passphrase: Optional[str] = None,
+        version: Optional[str] = None,
     ) -> WindowsBackupActionResult:
         """
             Shared dispatch path for ``run_backup_now``,
             ``restore_from_backup``, and ``verify_backup``.
+
+            :param job_id: The job identifier.
+            :param mode: One of the ``_MODE_*`` constants.
+            :param target: The restore target, when applicable.
+            :param encryption_passphrase: Runtime passphrase supplied
+                                          by the caller, or ``None``.
+            :param version: ``wbadmin`` version identifier for a
+                            restore, or ``None`` for the latest.
         """
+        if not _job_id_is_valid(job_id=job_id):
+            invalid = self._build_invalid_job_id_result(
+                job_id=job_id, target_path=target,
+            )
+            return invalid
+
         cfg = self._typed_config()
         spec_path = _job_path(job_dir=cfg.job_dir, job_id=job_id)
         read_script = _build_get_content_script(path=spec_path)
@@ -746,14 +872,41 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             )
             return failed
 
+        persisted_passphrase = spec.encryption_passphrase
         spec.encryption_passphrase = (
-            self._resolve_runtime_passphrase(persisted=spec)
+            self._resolve_runtime_passphrase(
+                persisted=spec,
+                supplied=encryption_passphrase,
+            )
         )
+        if (
+            spec.kind == WindowsBackupKind.RESTIC
+            and persisted_passphrase == _REDACTION_SENTINEL
+            and spec.encryption_passphrase is None
+        ):
+            # The job was created with a passphrase (the persisted
+            # spec holds the redaction sentinel) but none is
+            # available now.  Running restic without it would fail
+            # or block on a prompt, so fail fast with the reason.
+            failed = self._build_result(
+                status=WindowsBackupActionStatus.FAILED,
+                job_id=job_id,
+                target_path=target,
+                command=read_argv,
+                detail="encryption passphrase required",
+                stderr=(
+                    "the job is encrypted and its passphrase is not "
+                    "persisted; pass encryption_passphrase= to the "
+                    "verb or set config.encryption_passphrase"
+                ),
+            )
+            return failed
 
-        argv, stdin_payload = self._build_backend_command(
+        argv, stdin_payload, env_payload = self._build_backend_command(
             spec=spec,
             mode=mode,
             target=target,
+            version=version,
         )
         if argv is None:
             failed = self._build_result(
@@ -771,6 +924,7 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
         run_result = self._runner.run(
             list(argv),
             elevated=self._config.elevated,
+            env=env_payload,
             stdin=stdin_payload,
         )
         rtnval = self._wrap_run_result(
@@ -779,13 +933,22 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             target_path=target,
         )
-        # Robocopy uses non-zero exit codes 0-7 to communicate
-        # success-with-info.  Treat exit codes <= 7 as SUCCESS
-        # for the ROBOCOPY backend.
+        # Robocopy uses exit codes 0-7 to communicate
+        # success-with-info (the script ends with ``exit $rc`` so the
+        # real Robocopy code reaches the runner).  Only a genuine
+        # Robocopy code in that range is SUCCESS: a negative code is
+        # the runner's "timed out" / "elevation refused" marker and a
+        # timed-out or elevation-blocked run never ran to completion.
+        timed_out = getattr(run_result, "timed_out", False) is True
+        elevation_blocked = (
+            getattr(run_result, "elevation_blocked", False) is True
+        )
         if (
             spec.kind == WindowsBackupKind.ROBOCOPY
+            and timed_out is False
+            and elevation_blocked is False
             and rtnval.exit_code is not None
-            and rtnval.exit_code <= 7
+            and 0 <= rtnval.exit_code <= _ROBOCOPY_MAX_SUCCESS_EXIT_CODE
         ):
             rtnval.status = WindowsBackupActionStatus.SUCCESS
         return rtnval
@@ -796,62 +959,94 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
         spec: WindowsBackupJobSpec,
         mode: str,
         target: Optional[str],
+        version: Optional[str] = None,
     ) -> tuple:
         """
-            Build the argv and optional stdin payload for a
-            backend dispatch.
+            Build the argv, the optional stdin payload and the
+            optional child-environment overrides for a backend
+            dispatch.
+
+            :returns: ``(argv, stdin, env)``; ``argv`` is ``None`` for
+                      an unsupported kind / mode.
         """
         if spec.kind == WindowsBackupKind.WBADMIN:
             script = _build_wbadmin_run_script(
-                spec=spec, mode=mode, target=target,
+                spec=spec, mode=mode, target=target, version=version,
             )
             if script is None:
-                rtnval = (None, None)
+                rtnval = (None, None, None)
                 return rtnval
             argv = self._build_powershell_argv(script=script)
-            rtnval = (argv, None)
+            rtnval = (argv, None, None)
             return rtnval
         if spec.kind == WindowsBackupKind.ROBOCOPY:
             script = _build_robocopy_script(
                 spec=spec, mode=mode, target=target,
             )
             if script is None:
-                rtnval = (None, None)
+                rtnval = (None, None, None)
                 return rtnval
             argv = self._build_powershell_argv(script=script)
-            rtnval = (argv, None)
+            rtnval = (argv, None, None)
             return rtnval
         if spec.kind == WindowsBackupKind.RESTIC:
             script, needs_passphrase = _build_restic_script(
                 spec=spec, mode=mode, target=target,
             )
             if script is None:
-                rtnval = (None, None)
+                rtnval = (None, None, None)
                 return rtnval
             argv = self._build_powershell_argv(script=script)
-            stdin_payload: Optional[str] = None
+            env_payload: Optional[dict] = None
             if (
                 needs_passphrase is True
                 and spec.encryption_passphrase is not None
                 and len(spec.encryption_passphrase) > 0
             ):
-                stdin_payload = spec.encryption_passphrase
-            rtnval = (argv, stdin_payload)
+                # MYT-645 (D38): restic reads RESTIC_PASSWORD from its
+                # environment; the powershell.exe child inherits it.
+                env_payload = {
+                    _RESTIC_PASSWORD_ENV: spec.encryption_passphrase,
+                }
+            rtnval = (argv, None, env_payload)
             return rtnval
-        rtnval = (None, None)
+        rtnval = (None, None, None)
         return rtnval
 
     def _resolve_runtime_passphrase(
         self,
         *,
         persisted: WindowsBackupJobSpec,
+        supplied: Optional[str] = None,
     ) -> Optional[str]:
         """
             Resolve the runtime passphrase to forward to
             ``restic``.
+
+            The persisted spec never holds the real passphrase (it
+            is replaced by the redaction sentinel on write), so the
+            passphrase comes, in order of precedence, from:
+
+            1. the ``encryption_passphrase`` keyword of the verb;
+            2. ``config.encryption_passphrase``;
+            3. the persisted spec, only when an operator stored a
+               real (non-sentinel) value there.
+
+            :param persisted: The spec read back from disk.
+            :param supplied: The passphrase given to the verb.
+
+            :returns: The passphrase, or ``None`` when none is
+                      available.
         """
+        if supplied is not None and len(supplied) > 0:
+            rtnval: Optional[str] = supplied
+            return rtnval
+        configured = self._typed_config().encryption_passphrase
+        if configured is not None and len(configured) > 0:
+            rtnval = configured
+            return rtnval
         if persisted.encryption_passphrase is None:
-            rtnval: Optional[str] = None
+            rtnval = None
             return rtnval
         if persisted.encryption_passphrase == _REDACTION_SENTINEL:
             rtnval = None
@@ -920,7 +1115,9 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             :returns: True when ``Test-Path`` reports the path
                       exists.
         """
-        script = "Test-Path -Path '{}'".format(path)
+        script = "Test-Path -Path '{}'".format(
+            ps_escape_single_quoted(value=path),
+        )
         argv = self._build_powershell_argv(script=script)
         run_result = self._runner.run(
             list(argv), elevated=False,
@@ -930,6 +1127,35 @@ class WindowsBackupRestoreManager(BaseFeatureManager):
             return rtnval
         stripped = (run_result.stdout or "").strip().lower()
         rtnval = stripped == "true"
+        return rtnval
+
+    def _build_invalid_job_id_result(
+        self,
+        *,
+        job_id: Optional[str],
+        target_path: Optional[str] = None,
+    ) -> WindowsBackupActionResult:
+        """
+            Build the ``FAILED`` result returned when a caller-supplied
+            job id is not a strict identifier.  The runner is never
+            invoked for such an id.
+
+            :param job_id: The rejected job identifier.
+            :param target_path: The target the verb was given, if any.
+
+            :returns: The :class:`WindowsBackupActionResult`.
+        """
+        rtnval = self._build_result(
+            status=WindowsBackupActionStatus.FAILED,
+            job_id=job_id,
+            target_path=target_path,
+            command=[],
+            detail="invalid job id",
+            stderr=(
+                "invalid job id {!r}: expected letters, digits, '.', "
+                "'_' and '-' only, starting with a letter or digit"
+            ).format(job_id),
+        )
         return rtnval
 
     def _build_result(
@@ -1097,6 +1323,25 @@ def _job_path(*, job_dir: str, job_id: str) -> str:
     return rtnval
 
 
+def _job_id_is_valid(*, job_id: str) -> bool:
+    """
+        Report whether ``job_id`` is a strict identifier.
+
+        A job id is used as a file name under ``job_dir``; accepting
+        path separators would let ``..\\`` escape the directory.
+
+        :param job_id: The caller-supplied job identifier.
+
+        :returns: True when ``job_id`` matches
+                  ``[A-Za-z0-9][A-Za-z0-9._-]*``.
+    """
+    if not isinstance(job_id, str):
+        rtnval = False
+        return rtnval
+    rtnval = _JOB_ID_PATTERN.fullmatch(job_id) is not None
+    return rtnval
+
+
 # ----------------------------------------------------------------------
 # Module-level helpers — PowerShell script builders
 # ----------------------------------------------------------------------
@@ -1113,7 +1358,9 @@ def _build_set_content_script(*, path: str, body: str) -> str:
     """
     rtnval = (
         "$input | "
-        "Set-Content -Path '{}' -Encoding UTF8 -NoNewline".format(path)
+        "Set-Content -Path '{}' -Encoding UTF8 -NoNewline".format(
+            ps_escape_single_quoted(value=path),
+        )
     )
     return rtnval
 
@@ -1122,7 +1369,9 @@ def _build_remove_item_script(*, path: str) -> str:
     """
         Build a PowerShell ``Remove-Item`` script.
     """
-    rtnval = "Remove-Item -Path '{}' -Force -ErrorAction Stop".format(path)
+    rtnval = "Remove-Item -Path '{}' -Force -ErrorAction Stop".format(
+        ps_escape_single_quoted(value=path),
+    )
     return rtnval
 
 
@@ -1132,7 +1381,9 @@ def _build_get_content_script(*, path: str) -> str:
         file body verbatim.
     """
     rtnval = (
-        "Get-Content -Path '{}' -Raw -ErrorAction Stop".format(path)
+        "Get-Content -Path '{}' -Raw -ErrorAction Stop".format(
+            ps_escape_single_quoted(value=path),
+        )
     )
     return rtnval
 
@@ -1146,7 +1397,7 @@ def _build_get_childitem_script(*, path: str) -> str:
         "Get-ChildItem -Path '{}' -Filter '*.json' "
         "-ErrorAction Stop "
         "| Select-Object -ExpandProperty Name"
-    ).format(path)
+    ).format(ps_escape_single_quoted(value=path))
     return rtnval
 
 
@@ -1160,42 +1411,41 @@ def _build_wbadmin_run_script(
     spec: WindowsBackupJobSpec,
     mode: str,
     target: Optional[str],
+    version: Optional[str] = None,
 ) -> Optional[str]:
     """
         Build the ``wbadmin`` script body for the requested
         mode.  Returns ``None`` for an unknown mode.
+
+        :param spec: The job spec.
+        :param mode: One of the ``_MODE_*`` constants.
+        :param target: The restore target (restore mode).
+        :param version: The version identifier to restore, or
+                        ``None`` to resolve the latest one on the host
+                        (restore mode).
     """
     if mode == _MODE_RUN:
         include_arg = ",".join(spec.source_paths)
+        # Each ``-name:value`` pair is one single-quoted PowerShell
+        # literal: PowerShell hands the literal to wbadmin as ONE
+        # argument (quoting it itself when it contains a space) and
+        # nothing inside it is parsed as PowerShell syntax.
         rtnval: Optional[str] = (
             "wbadmin start backup "
-            "-backupTarget:{} "
-            "-include:{} "
+            "'-backupTarget:{}' "
+            "'-include:{}' "
             "-allCritical -quiet"
-        ).format(spec.destination, include_arg)
+        ).format(
+            ps_escape_single_quoted(value=spec.destination),
+            ps_escape_single_quoted(value=include_arg),
+        )
         return rtnval
     if mode == _MODE_RESTORE:
-        # The version_id is the most-recent version reported by
-        # ``wbadmin get versions``.  In practice the caller
-        # would resolve this via list_backups; here we default
-        # to "latest" which wbadmin does not natively support,
-        # so we emit a single-quoted placeholder that the
-        # operator can override via spec.destination acting as
-        # the version-id in restore-mode.  For Wave 5.1 we use
-        # the spec.id as the version label since the
-        # scheduled-tasks integration will eventually pin
-        # explicit version-ids.
-        rtnval = (
-            "wbadmin start recovery "
-            "-version:'{}' "
-            "-itemType:File "
-            "-items:'{}' "
-            "-recoveryTarget:'{}' "
-            "-quiet"
-        ).format(
-            spec.id,
-            target if target is not None else "",
-            target if target is not None else "",
+        if target is None:
+            rtnval = None
+            return rtnval
+        rtnval = _build_wbadmin_restore_script(
+            spec=spec, target=target, version=version,
         )
         return rtnval
     if mode == _MODE_VERIFY:
@@ -1203,9 +1453,90 @@ def _build_wbadmin_run_script(
             "wbadmin get items "
             "-version:'{}' "
             "-backupTarget:'{}'"
-        ).format(spec.id, spec.destination)
+        ).format(
+            ps_escape_single_quoted(value=spec.id),
+            ps_escape_single_quoted(value=spec.destination),
+        )
         return rtnval
     rtnval = None
+    return rtnval
+
+
+def _build_wbadmin_restore_script(
+    *,
+    spec: WindowsBackupJobSpec,
+    target: str,
+    version: Optional[str],
+) -> str:
+    """
+        Build the ``wbadmin start recovery`` script (MYT-488, D38).
+
+        Follows Microsoft's ``wbadmin start recovery`` reference:
+        ``-version`` is a backup version identifier in
+        ``MM/DD/YYYY-HH:MM`` form, ``-items`` is the comma-delimited
+        list of the files / folders to recover (the job's
+        ``source_paths``; with ``-itemType:File`` they must be on the
+        same volume under the same parent folder), ``-recoveryTarget``
+        is where to restore to, ``-recursive`` recovers the folders'
+        whole trees, and ``-machine`` must accompany
+        ``-backupTarget``.  Without ``version`` the latest identifier
+        reported by ``wbadmin get versions -backupTarget:<destination>``
+        (``Version identifier:`` lines, compared as dates) is used; the
+        script exits 2 when there is none.
+
+        Each ``-name:value`` token is a single-quoted PowerShell
+        literal, handed to wbadmin as one argument.
+
+        :param spec: The job spec.
+        :param target: The restore target.
+        :param version: The version identifier, or ``None``.
+
+        :returns: The script text.
+    """
+    destination = ps_escape_single_quoted(value=spec.destination)
+    items = ps_escape_single_quoted(value=",".join(spec.source_paths))
+    escaped_target = ps_escape_single_quoted(value=target)
+    statements: list = ["$ErrorActionPreference = 'Stop'"]
+    if version is None:
+        statements.append(
+            (
+                "$ccaiVersions = @(wbadmin get versions "
+                "'-backupTarget:{dest}' "
+                "| ForEach-Object {{ if ($_ -match "
+                "'^\\s*Version identifier\\s*:\\s*(\\S+)\\s*$') "
+                "{{ $Matches[1] }} }})"
+            ).format(dest=destination),
+        )
+        statements.append(
+            "if ($ccaiVersions.Count -eq 0) { "
+            "[Console]::Error.WriteLine('no wbadmin backup version found'); "
+            "exit 2 }"
+        )
+        statements.append(
+            "$ccaiVersion = $ccaiVersions | Sort-Object { "
+            "[datetime]::ParseExact($_, 'MM/dd/yyyy-HH:mm', "
+            "[Globalization.CultureInfo]::InvariantCulture) } "
+            "| Select-Object -Last 1"
+        )
+    else:
+        statements.append(
+            "$ccaiVersion = '{}'".format(
+                ps_escape_single_quoted(value=version),
+            ),
+        )
+    statements.append(
+        (
+            "wbadmin start recovery ('-version:' + $ccaiVersion) "
+            "'-itemType:File' "
+            "'-items:{items}' "
+            "'-backupTarget:{dest}' "
+            "('-machine:' + $env:COMPUTERNAME) "
+            "'-recoveryTarget:{target}' "
+            "-recursive -quiet"
+        ).format(items=items, dest=destination, target=escaped_target),
+    )
+    statements.append("exit $LASTEXITCODE")
+    rtnval = "; ".join(statements)
     return rtnval
 
 
@@ -1217,7 +1548,9 @@ def _build_wbadmin_get_versions_script(
         Build the ``wbadmin get versions`` script body.
     """
     rtnval = (
-        "wbadmin get versions -backupTarget:'{}'".format(destination)
+        "wbadmin get versions -backupTarget:'{}'".format(
+            ps_escape_single_quoted(value=destination),
+        )
     )
     return rtnval
 
@@ -1253,6 +1586,111 @@ def _parse_wbadmin_get_versions(*, stdout: str) -> list:
 # ----------------------------------------------------------------------
 
 
+def _robocopy_subdirectory_names(*, source_paths: list) -> list:
+    """
+        Derive one destination sub-directory name per source path.
+
+        ``Robocopy /MIR`` purges everything in its destination that
+        is not in its source, so two sources must never be mirrored
+        into the same directory.  Each source of a multi-source job
+        is therefore mirrored into ``<destination>\\<name>``, where
+        ``<name>`` is the leaf of the source path (``C:\\Users\\a``
+        -> ``a``; a drive root ``C:\\`` -> ``C``).  A name that
+        repeats (case-insensitively) is made unique with a ``_<n>``
+        suffix, ``<n>`` being the source's 1-based position, so the
+        mapping is stable for a given ``source_paths`` order.
+
+        :param source_paths: The job's source paths.
+
+        :returns: The sub-directory names, index-aligned with
+                  ``source_paths``.
+    """
+    rtnval: list = []
+    seen: set = set()
+    for index, source in enumerate(source_paths):
+        trimmed = str(source).rstrip("\\/")
+        drive, tail = ntpath.splitdrive(trimmed)
+        leaf = ntpath.basename(tail)
+        if len(leaf) == 0:
+            leaf = re.sub(r"[^A-Za-z0-9._\-]+", "_", drive).strip("_")
+        if len(leaf) == 0:
+            leaf = "source"
+
+        candidate = leaf
+        suffix = index + 1
+        while candidate.lower() in seen:
+            candidate = "{}_{}".format(leaf, suffix)
+            suffix = suffix + 1
+        seen.add(candidate.lower())
+        rtnval.append(candidate)
+    return rtnval
+
+
+def _robocopy_pairs(
+    *,
+    spec: WindowsBackupJobSpec,
+) -> list:
+    """
+        Pair every source path with the backup directory it is
+        mirrored into.
+
+        A single-source job mirrors straight into
+        ``spec.destination`` (the long-standing layout).  A job with
+        several sources mirrors each one into its own sub-directory
+        of ``spec.destination``; see
+        :func:`_robocopy_subdirectory_names`.
+
+        :param spec: The job spec.
+
+        :returns: A list of ``(source, backup_dir, subdirectory)``
+                  tuples; ``subdirectory`` is ``None`` for the
+                  single-source layout.
+    """
+    rtnval: list = []
+    sources = list(spec.source_paths)
+    if len(sources) <= 1:
+        for source in sources:
+            rtnval.append((source, spec.destination, None))
+        return rtnval
+
+    names = _robocopy_subdirectory_names(source_paths=sources)
+    base = str(spec.destination).rstrip("\\/")
+    for source, name in zip(sources, names):
+        backup_dir = "{}\\{}".format(base, name)
+        rtnval.append((source, backup_dir, name))
+    return rtnval
+
+
+def _join_robocopy_commands(*, commands: list) -> str:
+    """
+        Join per-pair Robocopy invocations into one script whose
+        process exit code is the highest Robocopy exit code seen.
+
+        ``powershell.exe -Command`` collapses the exit code of a
+        native command to 0 / 1 unless the script ends with an
+        explicit ``exit``; and with several invocations only the
+        last one would count.  The script therefore records the
+        highest ``$LASTEXITCODE`` (Robocopy: ``>= 8`` means failure)
+        and exits with it.  ``$LASTEXITCODE`` is seeded before each
+        invocation so that a Robocopy that could not be started is
+        reported as a failure rather than as a stale success.
+
+        :param commands: The ``Robocopy ...`` invocations.
+
+        :returns: The script body.
+    """
+    parts: list = ["$rc = 0"]
+    for command in commands:
+        parts.append(
+            "$global:LASTEXITCODE = {}".format(_ROBOCOPY_NOT_RUN_EXIT_CODE),
+        )
+        parts.append(command)
+        parts.append("if ($LASTEXITCODE -gt $rc) { $rc = $LASTEXITCODE }")
+    parts.append("exit $rc")
+    rtnval = "; ".join(parts)
+    return rtnval
+
+
 def _build_robocopy_script(
     *,
     spec: WindowsBackupJobSpec,
@@ -1266,36 +1704,51 @@ def _build_robocopy_script(
         Robocopy supports a single source / destination pair per
         invocation, so this helper iterates over the source
         list and joins the per-source invocations with ``;``.
+        Each source of a multi-source job has its own backup
+        sub-directory (see :func:`_robocopy_pairs`) because
+        ``/MIR`` purges whatever its source does not contain.
     """
+    pairs = _robocopy_pairs(spec=spec)
     if mode == _MODE_RUN:
         commands: list = []
-        for source in spec.source_paths:
+        for source, backup_dir, _ in pairs:
             commands.append(
                 "Robocopy '{}' '{}' /MIR /COPYALL /R:1 /W:1".format(
-                    source, spec.destination,
+                    ps_escape_single_quoted(value=source),
+                    ps_escape_single_quoted(value=backup_dir),
                 ),
             )
-        rtnval: Optional[str] = "; ".join(commands)
+        rtnval: Optional[str] = _join_robocopy_commands(commands=commands)
         return rtnval
     if mode == _MODE_RESTORE:
         if target is None:
             rtnval = None
             return rtnval
-        rtnval = (
-            "Robocopy '{}' '{}' /MIR /COPYALL /R:1 /W:1".format(
-                spec.destination, target,
+        commands = []
+        restore_base = str(target).rstrip("\\/")
+        for _, backup_dir, subdirectory in pairs:
+            if subdirectory is None:
+                restore_dir = target
+            else:
+                restore_dir = "{}\\{}".format(restore_base, subdirectory)
+            commands.append(
+                "Robocopy '{}' '{}' /MIR /COPYALL /R:1 /W:1".format(
+                    ps_escape_single_quoted(value=backup_dir),
+                    ps_escape_single_quoted(value=restore_dir),
+                ),
             )
-        )
+        rtnval = _join_robocopy_commands(commands=commands)
         return rtnval
     if mode == _MODE_VERIFY:
         commands = []
-        for source in spec.source_paths:
+        for source, backup_dir, _ in pairs:
             commands.append(
                 "Robocopy '{}' '{}' /L /MIR /R:0 /W:0".format(
-                    source, spec.destination,
+                    ps_escape_single_quoted(value=source),
+                    ps_escape_single_quoted(value=backup_dir),
                 ),
             )
-        rtnval = "; ".join(commands)
+        rtnval = _join_robocopy_commands(commands=commands)
         return rtnval
     rtnval = None
     return rtnval
@@ -1315,9 +1768,12 @@ def _build_restic_script(
     """
         Build the ``restic`` script body for the requested mode.
 
-        The passphrase is NEVER placed on the script body.
-        Instead, ``--password-file=-`` is appended and the
-        caller forwards the passphrase via runner stdin.
+        The passphrase is NEVER placed on the script body.  The
+        caller forwards it in the child environment as
+        ``RESTIC_PASSWORD`` (MYT-645, D38); restic has no
+        ``--password-file=-`` stdin convention.
+
+        :returns: ``(script, needs_passphrase)``.
     """
     needs_passphrase = (
         spec.encryption_passphrase is not None
@@ -1328,20 +1784,22 @@ def _build_restic_script(
     base_parts: list = [
         "restic",
         "--repo",
-        "'{}'".format(spec.destination),
+        "'{}'".format(ps_escape_single_quoted(value=spec.destination)),
     ]
-    if needs_passphrase is True:
-        base_parts.append("--password-file=-")
 
     if mode == _MODE_RUN:
         parts = list(base_parts)
         parts.append("backup")
         for source in spec.source_paths:
-            parts.append("'{}'".format(source))
+            parts.append(
+                "'{}'".format(ps_escape_single_quoted(value=source)),
+            )
         if spec.excludes is not None:
             for pattern in spec.excludes:
                 parts.append("--exclude")
-                parts.append("'{}'".format(pattern))
+                parts.append(
+                    "'{}'".format(ps_escape_single_quoted(value=pattern)),
+                )
         rtnval = (" ".join(parts), needs_passphrase)
         return rtnval
     if mode == _MODE_RESTORE:
@@ -1352,7 +1810,7 @@ def _build_restic_script(
         parts.append("restore")
         parts.append("latest")
         parts.append("--target")
-        parts.append("'{}'".format(target))
+        parts.append("'{}'".format(ps_escape_single_quoted(value=target)))
         rtnval = (" ".join(parts), needs_passphrase)
         return rtnval
     if mode == _MODE_VERIFY:

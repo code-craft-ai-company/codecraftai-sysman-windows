@@ -22,7 +22,8 @@ through cmdlets, not file edits.
 
 Windows has no POSIX mode.  The manager bundles a **mode-to-ACL translation table**
 that maps each of the 512 POSIX modes (0o000–0o777) to a canonical ACL pattern
-expressed as a list of `icacls /grant` arguments.  The table is an approximation —
+expressed as a list of `icacls /grant:r` arguments that form the whole explicit
+DACL (MYT-286, D38).  The table is an approximation —
 NTFS cannot perfectly express every POSIX combination — and the translation is
 documented as an OS-specific extension of the cross-OS contract.
 
@@ -270,7 +271,7 @@ returns such a result — the detail flows through normal action results.
 | create_symlink | `New-Item -ItemType SymbolicLink -Path '<link>' -Target '<target>'` |
 | remove_symlink | `Remove-Item -Path '<link>' -Force` |
 | chown | `icacls '<path>' /setowner '<user>'` [+ `icacls '<path>' /grant '<group>:(OI)(CI)F'`] |
-| chmod | translation-table-driven sequence: `icacls '<path>' /inheritance:r` then one `/remove`/`/grant` per principal |
+| chmod | one `icacls '<path>' /inheritance:r [/remove *<sid>]... [/remove:d *<sid>]... /grant:r '<p>:<flags>'...` making the table's grants the exact explicit DACL; Users / SYSTEM / Administrators by well-known SID (MYT-286) |
 
 ### Read Scripts (no elevation)
 

@@ -3,7 +3,7 @@
 
     Tests use a ``_MockCommandRunner`` that records every ``run`` call
     and returns pre-seeded :class:`RunResult` values keyed by argv
-    tuple.  All file I/O (PowerShell ``Get-Content`` / ``Set-Content``)
+    tuple.  All file I/O (PowerShell ``Get-Content`` / ``WriteAllText``)
     and service interaction (``Restart-Service``) is exercised entirely
     through the runner.
 """
@@ -17,6 +17,8 @@ from typing import Callable, Optional
 from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
+
+from ccai.sysman.common.featurebase import FeatureConfig
 
 from ccai.sysman.windows.sshserverconfiguration import (
     WindowsSshActionStatus,
@@ -114,11 +116,15 @@ def _read_argv(path: str) -> list:
 
 def _write_argv(path: str) -> list:
     """
-        Build the Set-Content argv for a path.
+        Build the BOM-free write argv for a path (MYT-649, D38:
+        ``[System.IO.File]::WriteAllText`` with ``UTF8Encoding($false)``
+        instead of ``Set-Content -Encoding utf8``, which writes a BOM
+        on Windows PowerShell 5.1).
     """
     script = (
         "$content = [Console]::In.ReadToEnd(); "
-        "Set-Content -Path '{}' -Value $content -NoNewline -Encoding utf8"
+        "[System.IO.File]::WriteAllText('{}', $content, "
+        "(New-Object System.Text.UTF8Encoding $false))"
     ).format(path)
     rtnval = _build_powershell_argv(script=script)
     return rtnval
@@ -298,8 +304,8 @@ def test_list_authorized_keys_uses_admin_path_when_is_admin_true():
 
 def test_set_sshd_setting_writes_when_absent():
     """
-        set_sshd_setting writes via Set-Content when the keyword is
-        missing.
+        set_sshd_setting writes (BOM-free WriteAllText) when the
+        keyword is missing.
     """
     runner = _MockCommandRunner(default_result=_ok())
     runner.results[tuple(_read_argv(_SSHD_CONFIG_PATH))] = _ok(
@@ -316,7 +322,7 @@ def test_set_sshd_setting_writes_when_absent():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(len(write_calls), 1)
     testbase.assert_equal(
@@ -347,7 +353,7 @@ def test_set_sshd_setting_skipped_when_already_set():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SKIPPED)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -372,7 +378,7 @@ def test_set_sshd_setting_replaces_existing_value():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     rendered = write_calls[0]["stdin"]
     testbase.assert_equal("PermitRootLogin yes" in rendered, False)
@@ -401,7 +407,7 @@ def test_dry_run_short_circuits_set_sshd_setting():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.DRY_RUN)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     testbase.assert_equal(result.command, _write_argv(_SSHD_CONFIG_PATH))
@@ -431,7 +437,7 @@ def test_remove_sshd_setting_skipped_when_absent():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SKIPPED)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -454,7 +460,7 @@ def test_remove_sshd_setting_rewrites_file():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     rendered = write_calls[0]["stdin"]
     testbase.assert_equal("PermitRootLogin" in rendered, False)
@@ -487,7 +493,7 @@ def test_add_match_block_appends_to_config():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     rendered = write_calls[0]["stdin"]
     testbase.assert_equal("Match User git" in rendered, True)
@@ -515,7 +521,7 @@ def test_remove_match_block_skipped_when_absent():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SKIPPED)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -543,7 +549,7 @@ def test_remove_match_block_rewrites_file():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     rendered = write_calls[0]["stdin"]
     testbase.assert_equal("Match" in rendered, False)
@@ -619,7 +625,7 @@ def test_add_authorized_key_writes_to_per_user_path():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(len(write_calls), 1)
     testbase.assert_equal(_AUTHORIZED_KEYS_PATH in write_calls[0]["args"][-1], True)
@@ -650,7 +656,7 @@ def test_add_authorized_key_writes_to_admin_path_when_is_admin_true():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(len(write_calls), 1)
     testbase.assert_equal(
@@ -681,7 +687,7 @@ def test_add_authorized_key_skipped_when_already_present():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SKIPPED)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -728,7 +734,7 @@ def test_remove_authorized_key_finds_by_fingerprint():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     written = write_calls[0]["stdin"]
     testbase.assert_equal(line_a in written, False)
@@ -756,7 +762,7 @@ def test_remove_authorized_key_skipped_when_fingerprint_absent():
 
     testbase.assert_equal(result.status, WindowsSshActionStatus.SKIPPED)
     write_calls = [
-        c for c in runner.calls if "Set-Content" in c["args"][-1]
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -823,7 +829,7 @@ def test_reads_never_elevate():
 
 def test_failed_command_returns_failed():
     """
-        A failed Set-Content write maps to FAILED with stderr /
+        A failed write maps to FAILED with stderr /
         exit_code.
     """
     runner = _MockCommandRunner()
@@ -831,7 +837,10 @@ def test_failed_command_returns_failed():
         stdout="Port 22\n",
     )
     runner.results[tuple(_write_argv(_SSHD_CONFIG_PATH))] = _fail(
-        stderr="Set-Content : Access to the path is denied.",
+        stderr=(
+            "Exception calling \"WriteAllText\" with \"3\" argument(s): "
+            "\"Access to the path is denied.\""
+        ),
     )
 
     manager = WindowsSshServerConfigurationManager(
@@ -845,7 +854,7 @@ def test_failed_command_returns_failed():
     testbase.assert_equal(result.status, WindowsSshActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(
-        "Set-Content" in result.stderr, True,
+        "WriteAllText" in result.stderr, True,
     )
     return
 
@@ -880,4 +889,136 @@ def test_parser_handles_match_block_followed_by_eof():
     )
     testbase.assert_equal(blocks[0].criteria, "User git")
     testbase.assert_equal(blocks[0].settings["AllowTcpForwarding"], "yes")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsSshServerConfigurationManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsSshServerConfigurationManagerConfig))
+    testbase.assert_equal(manager._config, WindowsSshServerConfigurationManagerConfig())
+
+    widened = WindowsSshServerConfigurationManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsSshServerConfigurationManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsSshServerConfigurationManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsSshServerConfigurationManagerConfig(elevated=True)
+    kept = WindowsSshServerConfigurationManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
+    return
+
+
+def test_admin_authorized_keys_write_restricts_acl():
+    """
+        MYT-649: OpenSSH for Windows ignores
+        administrators_authorized_keys unless only Administrators and
+        SYSTEM have access.  The write script therefore removes
+        inheritance and grants exactly those two (by SID), stops on
+        the first error and exits with the icacls exit code.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[tuple(_read_argv(_ADMIN_AUTHORIZED_KEYS_PATH))] = _ok(
+        stdout="",
+    )
+    line, _ = _build_test_key(label="admin@host")
+    manager = WindowsSshServerConfigurationManager(
+        runner=runner,
+        config=WindowsSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.add_authorized_key(
+        user="admin", key=line, is_admin=True,
+    )
+    testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
+    write_calls = [
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_true(script.startswith("$ErrorActionPreference = 'Stop'; "))
+    acl_fragment = (
+        "icacls.exe '{}' /inheritance:r "
+        "/grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; "
+        "exit $LASTEXITCODE"
+    ).format(_ADMIN_AUTHORIZED_KEYS_PATH)
+    testbase.assert_true(script.endswith(acl_fragment))
+    testbase.assert_true(
+        0 <= script.find("WriteAllText") < script.find("icacls.exe"),
+    )
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    return
+
+
+def test_user_authorized_keys_write_has_no_acl_change():
+    """
+        MYT-649: the per-user authorized_keys file is written exactly
+        as before (no ACL change).
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[tuple(_read_argv(_AUTHORIZED_KEYS_PATH))] = _ok(
+        stdout="",
+    )
+    line, _ = _build_test_key(label="alice@laptop")
+    manager = WindowsSshServerConfigurationManager(
+        runner=runner,
+        config=WindowsSshServerConfigurationManagerConfig(elevated=True),
+    )
+    manager.add_authorized_key(user="alice", key=line)
+    write_calls = [
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(
+        write_calls[0]["args"], _write_argv(_AUTHORIZED_KEYS_PATH),
+    )
+    return
+
+
+def test_writes_are_bom_free_utf8():
+    """
+        MYT-649 (D38): sshd_config and key files are written with
+        ``[System.IO.File]::WriteAllText`` and ``UTF8Encoding($false)``
+        (UTF-8 without a byte-order mark), never with ``Set-Content
+        -Encoding utf8`` (which prepends a BOM on Windows PowerShell
+        5.1).  The content stays on stdin.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[tuple(_read_argv(_SSHD_CONFIG_PATH))] = _ok(
+        stdout="Port 22\n",
+    )
+    manager = WindowsSshServerConfigurationManager(
+        runner=runner,
+        config=WindowsSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.set_sshd_setting(keyword="Port", value="2222")
+    testbase.assert_equal(result.status, WindowsSshActionStatus.SUCCESS)
+    write_calls = [
+        c for c in runner.calls if "WriteAllText" in c["args"][-1]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_equal(
+        script,
+        "$content = [Console]::In.ReadToEnd(); "
+        "[System.IO.File]::WriteAllText('{}', $content, "
+        "(New-Object System.Text.UTF8Encoding $false))".format(
+            _SSHD_CONFIG_PATH,
+        ),
+    )
+    testbase.assert_true("Set-Content" not in script)
+    testbase.assert_true("Port 2222" in write_calls[0]["stdin"])
+    testbase.assert_true("Port 2222" not in script)
     return

@@ -313,12 +313,14 @@ managed service as closely as Windows allows.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `chmod(path, mode)` THE SYSTEM SHALL look up the
-   POSIX `mode` in the bundled translation table and dispatch a sequence of
-   `icacls '<path>' /inheritance:r`, `icacls '<path>' /remove ...`, and
-   `icacls '<path>' /grant '<principal>:<permission_flags>'` calls that together
-   realise the closest-equivalent ACL.  The translation table maps POSIX
-   `owner/group/other` rwx bits to `OWNER/BUILTIN\Users/Everyone` principal
-   triples with NTFS `R`/`W`/`X`/`F` flags.
+   POSIX `mode` in the bundled translation table and dispatch ONE
+   `icacls '<path>' /inheritance:r [/remove *<sid> ...] [/remove:d *<sid> ...]
+   /grant:r '<principal>:<permission_flags>' ...` call that makes the table's
+   grants the exact explicit DACL (MYT-286, D38): every other explicit
+   principal is removed and `/grant:r` replaces earlier grants.  The table maps
+   POSIX owner / other bits to the owner and `BUILTIN\Users` by well-known SID
+   (`*S-1-5-32-545`), and always keeps SYSTEM (`*S-1-5-18`) and Administrators
+   (`*S-1-5-32-544`) at full control.
 2. WHEN the current ACL already matches the translation-table target
    (determined by `Get-Acl` comparison) THE SYSTEM SHALL skip execution and
    return a `WindowsFilesystemActionResult` with `status=SKIPPED`.

@@ -14,6 +14,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.windows.precisiontimemanagement import (
     WindowsPrecisionTimeActionStatus,
     WindowsPrecisionTimeManager,
@@ -770,4 +772,34 @@ def test_get_time_status_raises_on_unexpected_w32tm_failure():
     except WindowsPrecisionTimeQueryError:
         raised = True
     testbase.assert_equal(raised, True)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan 2026-12
+# ----------------------------------------------------------------------
+
+def test_manager_without_config_gets_typed_defaults():
+    """
+        MYT-489: constructed without a config, or with a plain
+        FeatureConfig, the manager works on its own typed config (all
+        feature-specific defaults present) instead of failing later
+        with AttributeError.
+    """
+    runner = _MockCommandRunner()
+    manager = WindowsPrecisionTimeManager(runner=runner)
+    testbase.assert_true(isinstance(manager._config, WindowsPrecisionTimeManagerConfig))
+    testbase.assert_equal(manager._config, WindowsPrecisionTimeManagerConfig())
+
+    widened = WindowsPrecisionTimeManager(
+        runner=runner, config=FeatureConfig(dry_run=True, elevated=True),
+    )
+    testbase.assert_true(isinstance(widened._config, WindowsPrecisionTimeManagerConfig))
+    testbase.assert_equal(
+        widened._config, WindowsPrecisionTimeManagerConfig(dry_run=True, elevated=True),
+    )
+
+    typed = WindowsPrecisionTimeManagerConfig(elevated=True)
+    kept = WindowsPrecisionTimeManager(runner=runner, config=typed)
+    testbase.assert_true(kept._config is typed)
     return

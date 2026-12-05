@@ -409,11 +409,31 @@ class WindowsHardwareInventoryManager(BaseFeatureManager):
         volume_command = self._build_powershell_argv(script=volume_script)
         volume_result = self._read(command=volume_command)
 
+        # ``Get-Partition`` is what relates a disk (DiskNumber) to a
+        # drive letter.  The probe is tolerant: when it fails the
+        # parser falls back to the one case that needs no join (one
+        # disk, one lettered volume) and otherwise reports no mount
+        # point instead of guessing one.
+        partition_script = (
+            "Get-Partition | Select-Object DiskNumber,DriveLetter {}"
+        ).format(_CONVERT_TO_JSON)
+        partition_command = self._build_powershell_argv(
+            script=partition_script,
+        )
+        partition_result = self._runner.run(
+            list(partition_command), elevated=False,
+        )
+        partition_stdout: Optional[str] = None
+        if partition_result.exit_code == 0:
+            partition_stdout = partition_result.stdout
+
         devices = _parse_get_disk_and_volume(
             disk_stdout=disk_result.stdout,
             disk_command=disk_command,
             volume_stdout=volume_result.stdout,
             volume_command=volume_command,
+            partition_stdout=partition_stdout,
+            partition_command=partition_command,
         )
         return devices
 
@@ -950,6 +970,8 @@ def _parse_get_disk_and_volume(
     disk_command: list[str],
     volume_stdout: str,
     volume_command: list[str],
+    partition_stdout: Optional[str] = None,
+    partition_command: Optional[list[str]] = None,
 ) -> list[WindowsStorageDeviceInfo]:
     """
         Parse ``Get-Disk`` + ``Get-Volume`` output.
@@ -975,6 +997,19 @@ def _parse_get_disk_and_volume(
           a multi-partition disk surfaces only the first volume's
           mountpoint, with subsequent partitions documented as a
           follow-up.
+        - Which volume belongs to which disk comes from
+          ``Get-Partition | Select-Object DiskNumber,DriveLetter``
+          (``partition_stdout``): a disk gets the alphabetically first
+          drive letter among ITS partitions.  The i-th disk is never
+          paired with the i-th drive letter; the two listings are not
+          ordered alike (several volumes per disk, optical drives).
+          Without partition data a mount point is reported only when
+          there is exactly one disk and one lettered volume.
+
+        :param partition_stdout: Output of the ``Get-Partition``
+                                 probe, or ``None`` when it failed.
+        :param partition_command: The argv of that probe (for the
+                                  exception on malformed JSON).
 
         :returns: One :class:`WindowsStorageDeviceInfo` per
                   ``Get-Disk`` record.
@@ -1000,14 +1035,44 @@ def _parse_get_disk_and_volume(
             continue
         volume_map[drive_letter] = record
 
-    # Pick a deterministic first DriveLetter to associate with the
-    # first disk.  ``Get-Disk`` doesn't directly correlate, so the
-    # pilot uses the alphabetic order of DriveLetters.
     drive_letters = sorted([
         letter for letter in volume_map.keys() if isinstance(letter, str)
     ])
 
-    for index, record in enumerate(disk_records):
+    # Disk number -> sorted drive letters, from ``Get-Partition``.
+    # ``None`` means "no partition data" (the probe failed or printed
+    # nothing), which is different from "this disk has no letter".
+    letters_by_disk: Optional[dict] = None
+    if partition_stdout is not None and len(partition_stdout.strip()) > 0:
+        partition_records = _coerce_json_records(
+            stdout=partition_stdout,
+            command=partition_command or [],
+        )
+        letters_by_disk = {}
+        for partition in partition_records:
+            if not isinstance(partition, dict):
+                continue
+            partition_letter = partition.get("DriveLetter")
+            # A partition without a letter carries NUL (or null).
+            if not isinstance(partition_letter, str):
+                continue
+            if len(partition_letter) != 1 or not partition_letter.isalpha():
+                continue
+            try:
+                partition_disk = int(partition.get("DiskNumber"))
+            except (TypeError, ValueError):
+                continue
+            disk_letters = letters_by_disk.setdefault(partition_disk, [])
+            if partition_letter not in disk_letters:
+                disk_letters.append(partition_letter)
+        for disk_letters in letters_by_disk.values():
+            disk_letters.sort()
+
+    disk_count = len([
+        record for record in disk_records if isinstance(record, dict)
+    ])
+
+    for record in disk_records:
         if not isinstance(record, dict):
             continue
 
@@ -1021,11 +1086,29 @@ def _parse_get_disk_and_volume(
 
         mountpoint: Optional[str] = None
         filesystem: Optional[str] = None
-        if index < len(drive_letters):
-            letter = drive_letters[index]
-            volume = volume_map.get(letter, {})
+        letter: Optional[str] = None
+        if letters_by_disk is not None:
+            try:
+                disk_number: Optional[int] = int(record.get("Number"))
+            except (TypeError, ValueError):
+                disk_number = None
+            if disk_number is not None:
+                disk_letters = letters_by_disk.get(disk_number, [])
+                if len(disk_letters) > 0:
+                    letter = disk_letters[0]
+        elif disk_count == 1 and len(drive_letters) == 1:
+            # No partition data: with exactly one disk and one
+            # lettered volume the pairing needs no join.  Anything
+            # else would be a guess (several volumes per disk, optical
+            # drives), so no mount point is reported.
+            letter = drive_letters[0]
+
+        if letter is not None:
+            mountpoint = "{}:\\".format(letter)
+            volume = volume_map.get(letter)
+            if not isinstance(volume, dict):
+                volume = volume_map.get(letter.upper(), {})
             if isinstance(volume, dict):
-                mountpoint = "{}:\\".format(letter)
                 filesystem = volume.get("FileSystemType")
 
         device = WindowsStorageDeviceInfo(
