@@ -3,6 +3,11 @@
     JSON-line sink.  The sink is any object exposing a ``write(line)``
     method; the canonical implementation is a file opened in append
     mode, but tests can supply an in-memory list adapter.
+
+    The recorded ``command`` always goes through
+    :func:`ccai.interfaces.icommandrunner.redact_argv`, so a
+    :class:`ccai.interfaces.icommandrunner.SecretArg` element is never
+    written to the sink, even by a runner that left it in the result.
 """
 
 import json
@@ -12,6 +17,8 @@ import uuid
 
 from dataclasses import dataclass
 from typing import Any, Optional
+
+from ccai.interfaces.icommandrunner import redact_argv
 
 from ccai.sysman.windows.runners.models import (
     WindowsExecutionContext,
@@ -123,7 +130,7 @@ class WindowsPersistenceAspect:
 
         record = {
             "entry_id": entry_id,
-            "command": list(result.command),
+            "command": redact_argv(result.command),
             "cwd": context.cwd,
             "env": logged_env,
             "transport": context.transport,

@@ -18,18 +18,44 @@
     (``add_aspect`` / ``remove_aspect``) and tracks per-instance
     reliability metrics for parity with
     :class:`WindowsSshCommandRunner`.
+
+    The runner declares every optional foundations 1.4.0 capability
+    (:class:`ccai.interfaces.icommandrunner.RunnerCapabilities`) on
+    every platform it runs on:
+
+    - ``private_stdin``: ``stdin`` is written to the child's standard
+      input pipe only.  It is never put in argv, the execution
+      context, a result, a log line or an error message.
+    - ``binary_stdin``: ``stdin`` may be ``bytes`` (sent unchanged)
+      and ``capture_bytes=True`` fills
+      :attr:`WindowsRunResult.stdout_bytes` with the raw output.
+    - ``streaming_output``: ``stream_output=True`` runs the child
+      with :class:`subprocess.Popen` and reader threads, so
+      ``on_output`` / ``on_error`` receive text chunks as they
+      arrive.
+    - ``secret_args``: :class:`ccai.interfaces.icommandrunner.SecretArg`
+      argv elements are replaced by
+      :func:`ccai.interfaces.icommandrunner.redact_argv` in every
+      result ``command`` (and so in every aspect record).  The child
+      process still receives the real values.
 """
 
+import codecs
 import ctypes
+import errno
 import locale
 import logging
 import os
 import platform
+import queue
 import subprocess
+import threading
 import time
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+
+from ccai.interfaces.icommandrunner import RunnerCapabilities, redact_argv
 
 from ccai.sysman.windows.runners.models import (
     WindowsExecutionContext,
@@ -55,6 +81,142 @@ _ELEVATION_BLOCKED_MESSAGE = (
     "Process is not elevated; cannot satisfy elevated=True. "
     "Run as Administrator."
 )
+
+_TIMED_OUT_MESSAGE = "Command timed out"
+
+# The features this runner delivers on Windows, Linux and macOS.
+_LOCAL_RUNNER_CAPABILITIES = RunnerCapabilities(
+    private_stdin=True,
+    binary_stdin=True,
+    streaming_output=True,
+    secret_args=True,
+)
+
+# Streaming (``stream_output=True``) settings.
+_STREAM_READ_SIZE = 65536
+_STREAM_JOIN_GRACE_SECONDS = 5.0
+_STREAM_THREAD_NAME_PREFIX = "WindowsLocalCommandRunner-stream"
+
+
+def _pump_stream(stream: Any, stream_name: str, chunk_queue: queue.Queue) -> None:
+    """
+        Reader-thread body: put each chunk read from ``stream`` on
+        ``chunk_queue`` as ``(stream_name, bytes)`` and finish with
+        ``(stream_name, None)`` at end of file.
+
+        :param stream: The child's binary stdout or stderr pipe.
+        :param stream_name: ``"stdout"`` or ``"stderr"``.
+        :param chunk_queue: The queue the runner reads from.
+    """
+    try:
+        while True:
+            data = stream.read1(_STREAM_READ_SIZE)
+            if len(data) == 0:
+                break
+            chunk_queue.put((stream_name, data))
+    finally:
+        chunk_queue.put((stream_name, None))
+    return
+
+
+def _feed_stdin(stream: Any, payload: bytes) -> None:
+    """
+        Writer-thread body: write ``payload`` to the child's stdin
+        pipe and close it.
+
+        A child that exits (or closes its stdin) before reading
+        everything is not an error, exactly as in
+        :meth:`subprocess.Popen.communicate`: ``BrokenPipeError`` and
+        ``EINVAL`` (how Windows reports it) are ignored.
+
+        :param stream: The child's binary stdin pipe.
+        :param payload: The bytes to send.
+    """
+    try:
+        stream.write(payload)
+    except BrokenPipeError:
+        pass
+    except OSError as ose:
+        if ose.errno != errno.EINVAL:
+            raise
+
+    try:
+        stream.close()
+    except BrokenPipeError:
+        pass
+    except OSError as ose:
+        if ose.errno != errno.EINVAL:
+            raise
+    return
+
+
+class _StreamState:
+    """
+        Per-stream bookkeeping for ``stream_output=True``: keeps the
+        raw chunks for the final result and hands decoded text chunks
+        to the caller's callback.
+
+        The text chunks are decoded incrementally with the runner's
+        output encoding and error handler, and line endings are
+        normalised to LF exactly as :meth:`_decode_output` does.  A
+        trailing CR is held back until the next chunk so a CRLF split
+        across two reads still becomes one LF; the concatenated chunks
+        therefore equal the decoded ``stdout`` / ``stderr`` text.
+    """
+
+    def __init__(
+        self,
+        *,
+        callback: Optional[Callable[[str], None]],
+        encoding: str,
+        errors: str,
+    ) -> None:
+        """
+            :param callback: ``on_output`` / ``on_error``, or ``None``.
+            :param encoding: The output encoding.
+            :param errors: The decode error handler.
+        """
+        self.chunks: list[bytes] = []
+        self.finished: bool = False
+        self._callback = callback
+        decoder_factory = codecs.getincrementaldecoder(encoding)
+        self._decoder = decoder_factory(errors=errors)
+        self._pending_cr: str = ""
+        return
+
+    def feed(self, data: Optional[bytes]) -> None:
+        """
+            Record one chunk and pass its text to the callback.
+
+            :param data: The chunk, or ``None`` at end of stream.
+        """
+        if self.finished is True:
+            return
+
+        if data is None:
+            self.finished = True
+            text = self._decoder.decode(b"", True)
+        else:
+            self.chunks.append(data)
+            text = self._decoder.decode(data, False)
+
+        text = self._pending_cr + text
+        self._pending_cr = ""
+        if self.finished is False and text.endswith("\r"):
+            text = text[:-1]
+            self._pending_cr = "\r"
+
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if self._callback is not None and len(text) > 0:
+            self._callback(text)
+        return
+
+    def raw(self) -> bytes:
+        """
+            :returns: Every byte received so far.
+        """
+        rtnval = b"".join(self.chunks)
+        return rtnval
 
 
 @dataclass
@@ -121,7 +283,9 @@ class WindowsLocalRunnerConfig:
 class WindowsLocalCommandRunner:
     """
         ``ICommandRunner`` implementation that runs commands locally
-        via :func:`subprocess.run`.
+        via :func:`subprocess.run` (:class:`subprocess.Popen` with
+        ``stream_output=True``).  Declares every foundations runner
+        capability; see :attr:`capabilities`.
     """
 
     def __init__(
@@ -147,6 +311,17 @@ class WindowsLocalCommandRunner:
             The active :class:`WindowsLocalRunnerConfig`.
         """
         return self._config
+
+    @property
+    def capabilities(self) -> RunnerCapabilities:
+        """
+            The optional foundations runner features this runner
+            delivers: ``private_stdin``, ``binary_stdin``,
+            ``streaming_output`` and ``secret_args`` (see the module
+            docstring).  Read it with
+            :func:`ccai.interfaces.icommandrunner.runner_capabilities`.
+        """
+        return _LOCAL_RUNNER_CAPABILITIES
 
     @property
     def is_elevated(self) -> bool:
@@ -203,11 +378,13 @@ class WindowsLocalCommandRunner:
         elevated: bool = False,
         cwd: Optional[str] = None,
         env: Optional[dict[str, str]] = None,
-        stdin: Optional[str] = None,
+        stdin: Optional[Union[str, bytes]] = None,
         timeout: Optional[float] = None,
         on_output: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         capture_output: bool = True,
+        capture_bytes: bool = False,
+        stream_output: bool = False,
     ) -> WindowsRunResult:
         """
             Execute a single command locally.
@@ -215,7 +392,12 @@ class WindowsLocalCommandRunner:
             :param args: Argument vector for the command.  Pass
                          through verbatim; the runner does NOT
                          auto-wrap shell-script strings or prepend
-                         any privilege command.
+                         any privilege command.  Elements may be
+                         :class:`ccai.interfaces.icommandrunner.SecretArg`:
+                         the child receives the real value, and the
+                         result's ``command`` holds
+                         :func:`ccai.interfaces.icommandrunner.redact_argv`
+                         of the argv.
             :param elevated: When True, the runner verifies that the
                              host process holds an Administrator
                              token.  If not, the call returns a typed
@@ -225,17 +407,36 @@ class WindowsLocalCommandRunner:
             :param env: Environment overrides.  Behaviour controlled
                         by
                         :attr:`WindowsLocalRunnerConfig.merge_env_with_process`.
-            :param stdin: Optional stdin payload passed via
-                          :func:`subprocess.run`'s ``input`` parameter.
+            :param stdin: Optional stdin payload, written to the
+                          child's standard input pipe only (never to
+                          argv, the context, the result or a log).
+                          ``str`` is encoded with the output encoding
+                          (see :meth:`_encode_input`); ``bytes`` is
+                          sent unchanged.
             :param timeout: Timeout in seconds; ``None`` means no
                             timeout.
             :param on_output: Callback invoked with the captured
-                              stdout.
+                              stdout (once, after completion; per
+                              chunk with ``stream_output=True``).
             :param on_error: Callback invoked with the captured
-                             stderr.
+                             stderr (once, after completion; per
+                             chunk with ``stream_output=True``).
             :param capture_output: When False, stdout/stderr are
                                    inherited from the parent process
-                                   and the callbacks receive nothing.
+                                   and the callbacks receive nothing
+                                   (``stream_output`` and
+                                   ``capture_bytes`` then have no
+                                   effect).
+            :param capture_bytes: When True, the result's
+                                  ``stdout_bytes`` holds the raw
+                                  stdout bytes; ``stdout`` is still
+                                  the decoded text.
+            :param stream_output: When True, ``on_output`` /
+                                  ``on_error`` receive decoded text
+                                  chunks as the child writes them.
+                                  The result still holds the complete
+                                  output, and ``timeout`` still stops
+                                  the child.
 
             :returns: A :class:`WindowsRunResult`.
         """
@@ -256,7 +457,7 @@ class WindowsLocalCommandRunner:
                 exit_code=0,
                 stdout="",
                 stderr="",
-                command=list(context.args),
+                command=redact_argv(context.args),
                 dry_run=True,
                 transport="local",
             )
@@ -274,7 +475,7 @@ class WindowsLocalCommandRunner:
                     exit_code=-1,
                     stdout="",
                     stderr=_ELEVATION_BLOCKED_MESSAGE,
-                    command=list(context.args),
+                    command=redact_argv(context.args),
                     transport="local",
                     elevation_blocked=True,
                 )
@@ -298,6 +499,8 @@ class WindowsLocalCommandRunner:
             on_output=on_output,
             on_error=on_error,
             stdin=stdin,
+            capture_bytes=capture_bytes,
+            stream_output=stream_output,
         )
         end_monotonic = time.monotonic()
 
@@ -503,18 +706,116 @@ class WindowsLocalCommandRunner:
             error.  Text that was decoded with ``"surrogateescape"``
             round-trips.
 
+            The raised :class:`UnicodeEncodeError` keeps the encoding,
+            positions and reason but not the payload: its ``object``
+            is empty and its message names no character, so a logged
+            or reported error never shows any of the (possibly
+            secret) stdin content.
+
             :param text: The payload.
 
             :returns: The encoded payload.
+
+            :raises UnicodeEncodeError: When the payload holds a
+                                        character the encoding
+                                        cannot represent.
         """
         payload = text
         if os.linesep != "\n":
             payload = payload.replace("\n", os.linesep)
-        rtnval = payload.encode(
-            self._resolve_output_encoding(),
-            errors=self._config.decode_errors,
-        )
+
+        masked_error: Optional[UnicodeEncodeError] = None
+        try:
+            rtnval = payload.encode(
+                self._resolve_output_encoding(),
+                errors=self._config.decode_errors,
+            )
+        except UnicodeEncodeError as uee:
+            masked_error = UnicodeEncodeError(
+                uee.encoding, "", uee.start, uee.end, uee.reason,
+            )
+
+        if masked_error is not None:
+            # Raised outside the ``except`` block so the original
+            # exception (whose ``object`` is the whole payload) is
+            # not chained as ``__context__``.
+            raise masked_error
+
         return rtnval
+
+    def _prepare_stdin(
+        self,
+        *,
+        stdin: Optional[Union[str, bytes]],
+    ) -> Optional[bytes]:
+        """
+            Turn the caller's ``stdin`` into the bytes for the child.
+
+            :param stdin: ``None``, text (encoded with
+                          :meth:`_encode_input`, unchanged from
+                          before) or bytes (sent unchanged).
+
+            :returns: The payload bytes, or ``None`` for no stdin.
+        """
+        if stdin is None:
+            return None
+        if isinstance(stdin, (bytes, bytearray, memoryview)):
+            rtnval = bytes(stdin)
+            return rtnval
+        rtnval = self._encode_input(text=stdin)
+        return rtnval
+
+    def _raw_output(self, *, data) -> bytes:
+        """
+            Return captured child output as raw bytes for
+            ``stdout_bytes``.
+
+            :param data: The captured ``bytes``, ``None`` (nothing
+                         captured) or text (only from a substituted
+                         :func:`subprocess.run`), which is encoded with
+                         the output encoding.
+
+            :returns: The raw output; ``b""`` for ``None``.
+        """
+        if data is None:
+            rtnval = b""
+            return rtnval
+        if isinstance(data, str):
+            rtnval = data.encode(
+                self._resolve_output_encoding(),
+                errors=self._config.decode_errors,
+            )
+            return rtnval
+        rtnval = bytes(data)
+        return rtnval
+
+    def _missing_executable_result(
+        self,
+        *,
+        args: list[str],
+        error: FileNotFoundError,
+    ) -> WindowsRunResult:
+        """
+            Map a missing executable to an exit-code-127 result.
+
+            ``str(error)`` names the executable through ``repr()``
+            (POSIX) or not at all (Windows), so a
+            :class:`ccai.interfaces.icommandrunner.SecretArg` first
+            element shows as its masked repr.
+
+            :param args: The argv that was run.
+            :param error: The error raised by :mod:`subprocess`.
+
+            :returns: The failed :class:`WindowsRunResult`.
+        """
+        missing_result = WindowsRunResult(
+            exit_code=127,
+            stdout="",
+            stderr=str(error),
+            command=redact_argv(args),
+            transport="local",
+        )
+        return missing_result
 
     def _invoke_subprocess(
         self,
@@ -526,11 +827,14 @@ class WindowsLocalCommandRunner:
         capture_output: bool,
         on_output: Optional[Callable[[str], None]],
         on_error: Optional[Callable[[str], None]],
-        stdin: Optional[str],
+        stdin: Optional[Union[str, bytes]],
+        capture_bytes: bool = False,
+        stream_output: bool = False,
     ) -> WindowsRunResult:
         """
-            Invoke :func:`subprocess.run` and map the outcome to a
-            :class:`WindowsRunResult`.
+            Invoke :func:`subprocess.run` (or, with ``stream_output``
+            and ``capture_output``, :meth:`_invoke_streaming`) and map
+            the outcome to a :class:`WindowsRunResult`.
         """
         creation_flags = self._resolve_creation_flags()
 
@@ -539,9 +843,21 @@ class WindowsLocalCommandRunner:
         # and ``errors="strict"``, so one byte outside that code page
         # (a localised message, a non-ASCII account name) would raise
         # UnicodeDecodeError out of ``run``.
-        stdin_bytes: Optional[bytes] = None
-        if stdin is not None:
-            stdin_bytes = self._encode_input(text=stdin)
+        stdin_bytes = self._prepare_stdin(stdin=stdin)
+
+        if stream_output is True and capture_output is True:
+            streamed_result = self._invoke_streaming(
+                args=args,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                on_output=on_output,
+                on_error=on_error,
+                stdin_bytes=stdin_bytes,
+                capture_bytes=capture_bytes,
+                creation_flags=creation_flags,
+            )
+            return streamed_result
 
         try:
             proc = subprocess.run(
@@ -555,7 +871,7 @@ class WindowsLocalCommandRunner:
             )
         except subprocess.TimeoutExpired as te:
             partial_stdout: str = ""
-            partial_stderr: str = "Command timed out"
+            partial_stderr: str = _TIMED_OUT_MESSAGE
             if te.stdout is not None:
                 partial_stdout = self._decode_output(data=te.stdout)
             if te.stderr is not None:
@@ -565,18 +881,16 @@ class WindowsLocalCommandRunner:
                 exit_code=-1,
                 stdout=partial_stdout,
                 stderr=partial_stderr,
-                command=list(args),
+                command=redact_argv(args),
                 timed_out=True,
                 transport="local",
             )
+            if capture_bytes is True and capture_output is True:
+                timeout_result.stdout_bytes = self._raw_output(data=te.stdout)
             return timeout_result
         except FileNotFoundError as fnf:
-            missing_result = WindowsRunResult(
-                exit_code=127,
-                stdout="",
-                stderr=str(fnf),
-                command=list(args),
-                transport="local",
+            missing_result = self._missing_executable_result(
+                args=args, error=fnf,
             )
             return missing_result
 
@@ -596,7 +910,192 @@ class WindowsLocalCommandRunner:
             exit_code=proc.returncode,
             stdout=stdout_text,
             stderr=stderr_text,
-            command=list(args),
+            command=redact_argv(args),
             transport="local",
         )
+        if capture_bytes is True and capture_output is True:
+            subprocess_result.stdout_bytes = self._raw_output(data=proc.stdout)
         return subprocess_result
+
+    def _invoke_streaming(
+        self,
+        *,
+        args: list[str],
+        cwd: Optional[str],
+        env: Optional[dict[str, str]],
+        timeout: Optional[float],
+        on_output: Optional[Callable[[str], None]],
+        on_error: Optional[Callable[[str], None]],
+        stdin_bytes: Optional[bytes],
+        capture_bytes: bool,
+        creation_flags: int,
+    ) -> WindowsRunResult:
+        """
+            Run the child with :class:`subprocess.Popen` and pass its
+            output to the callbacks as it arrives
+            (``stream_output=True``).
+
+            Two daemon reader threads put raw chunks on a queue (and a
+            writer thread feeds ``stdin_bytes``, so a large payload
+            cannot deadlock against a full output pipe).  The calling
+            thread takes the chunks off the queue and calls
+            ``on_output`` / ``on_error``, so the callbacks are never
+            called concurrently and never from another thread.  The
+            result is built from every byte received, decoded exactly
+            as the non-streaming path decodes it.
+
+            ``timeout`` covers the whole run, as with
+            :func:`subprocess.run`: when it expires (or a callback
+            raises), the child is killed, waited for, and the helper
+            threads are joined (each for at most
+            ``_STREAM_JOIN_GRACE_SECONDS``, in case a grandchild keeps
+            a pipe open).  A timed-out result has ``exit_code=-1``,
+            ``timed_out=True``, the partial stdout, and the partial
+            stderr or ``"Command timed out"`` when there was none.
+        """
+        stdin_pipe: Optional[int] = None
+        if stdin_bytes is not None:
+            stdin_pipe = subprocess.PIPE
+
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=cwd,
+                env=env,
+                stdin=stdin_pipe,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creation_flags,
+            )
+        except FileNotFoundError as fnf:
+            missing_result = self._missing_executable_result(
+                args=args, error=fnf,
+            )
+            return missing_result
+
+        encoding = self._resolve_output_encoding()
+        errors = self._config.decode_errors
+        states = {
+            "stdout": _StreamState(
+                callback=on_output, encoding=encoding, errors=errors,
+            ),
+            "stderr": _StreamState(
+                callback=on_error, encoding=encoding, errors=errors,
+            ),
+        }
+
+        chunk_queue: queue.Queue = queue.Queue()
+        # (thread, the pipe it owns) pairs.
+        helpers: list[tuple[threading.Thread, Any]] = []
+        for stream_name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            reader = threading.Thread(
+                target=_pump_stream,
+                args=(stream, stream_name, chunk_queue),
+                name="{}-{}".format(_STREAM_THREAD_NAME_PREFIX, stream_name),
+                daemon=True,
+            )
+            helpers.append((reader, stream))
+        if stdin_bytes is not None:
+            writer = threading.Thread(
+                target=_feed_stdin,
+                args=(proc.stdin, stdin_bytes),
+                name="{}-stdin".format(_STREAM_THREAD_NAME_PREFIX),
+                daemon=True,
+            )
+            helpers.append((writer, proc.stdin))
+        for helper, _ in helpers:
+            helper.start()
+
+        deadline: Optional[float] = None
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+
+        timed_out = False
+        finished_normally = False
+        try:
+            open_streams = 2
+            while open_streams > 0:
+                wait_seconds = self._seconds_left(deadline=deadline)
+                if wait_seconds is not None and wait_seconds <= 0.0:
+                    timed_out = True
+                    break
+                try:
+                    stream_name, chunk = chunk_queue.get(timeout=wait_seconds)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if chunk is None:
+                    open_streams = open_streams - 1
+                states[stream_name].feed(chunk)
+
+            if timed_out is False:
+                try:
+                    proc.wait(timeout=self._seconds_left(deadline=deadline))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            finished_normally = True
+        finally:
+            if finished_normally is False or timed_out is True:
+                proc.kill()
+            proc.wait()
+            for helper, pipe in helpers:
+                helper.join(_STREAM_JOIN_GRACE_SECONDS)
+                # A pipe is closed only once its thread is done with it.
+                if helper.is_alive() is False:
+                    pipe.close()
+
+        if timed_out is True:
+            # Hand over what the readers got before they stopped.
+            while True:
+                try:
+                    stream_name, chunk = chunk_queue.get_nowait()
+                except queue.Empty:
+                    break
+                states[stream_name].feed(chunk)
+            for state in states.values():
+                state.feed(None)
+
+        stdout_raw = states["stdout"].raw()
+        stderr_raw = states["stderr"].raw()
+
+        if timed_out is True:
+            partial_stdout = ""
+            partial_stderr = _TIMED_OUT_MESSAGE
+            if len(stdout_raw) > 0:
+                partial_stdout = self._decode_output(data=stdout_raw)
+            if len(stderr_raw) > 0:
+                partial_stderr = self._decode_output(data=stderr_raw)
+            streamed_result = WindowsRunResult(
+                exit_code=-1,
+                stdout=partial_stdout,
+                stderr=partial_stderr,
+                command=redact_argv(args),
+                timed_out=True,
+                transport="local",
+            )
+        else:
+            streamed_result = WindowsRunResult(
+                exit_code=proc.returncode,
+                stdout=self._decode_output(data=stdout_raw),
+                stderr=self._decode_output(data=stderr_raw),
+                command=redact_argv(args),
+                transport="local",
+            )
+
+        if capture_bytes is True:
+            streamed_result.stdout_bytes = stdout_raw
+        return streamed_result
+
+    def _seconds_left(self, *, deadline: Optional[float]) -> Optional[float]:
+        """
+            :param deadline: A :func:`time.monotonic` deadline, or
+                             ``None`` for no timeout.
+
+            :returns: The seconds until ``deadline`` (zero or less
+                      once it has passed), or ``None`` for no
+                      deadline.
+        """
+        if deadline is None:
+            return None
+        rtnval = deadline - time.monotonic()
+        return rtnval

@@ -62,7 +62,11 @@ class WindowsRunResult:
                           error).
         :param stdout: Captured standard output.
         :param stderr: Captured standard error.
-        :param command: Argument vector that was executed.
+        :param command: Argument vector that was executed, as
+                        :func:`ccai.interfaces.icommandrunner.redact_argv`
+                        returns it: every
+                        :class:`ccai.interfaces.icommandrunner.SecretArg`
+                        element is replaced by ``"***"``.
         :param timed_out: True if the command was killed by a timeout.
         :param dry_run: True if the result is synthetic.
         :param duration_ms: Wall-clock execution time in milliseconds.
@@ -76,6 +80,10 @@ class WindowsRunResult:
                                   so the runner surfaces this case as
                                   a typed flag in addition to a
                                   failure exit code.
+        :param stdout_bytes: The raw standard output; set only when
+                             the runner was called with
+                             ``capture_bytes=True`` (and captured
+                             output), otherwise ``None``.
     """
 
     exit_code: Optional[int]
@@ -88,6 +96,7 @@ class WindowsRunResult:
     retry_count: int = 0
     transport: str = "local"
     elevation_blocked: bool = False
+    stdout_bytes: Optional[bytes] = None
 
     @property
     def success(self) -> bool:
