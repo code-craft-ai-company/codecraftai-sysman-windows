@@ -10,6 +10,9 @@
       and refuses ``elevated=True`` calls when the host process is
       not elevated, surfacing the refusal as a typed
       :class:`WindowsRunResult` with ``elevation_blocked=True``.
+      Declares every foundations 1.4.0 runner capability
+      (``private_stdin``, ``binary_stdin``, ``streaming_output``,
+      ``secret_args``).
     - :class:`WindowsSshCommandRunner` -- skeleton SSH runner that
       preserves the public surface of the local runner so that a
       future patch can plug in the transport (``paramiko`` against

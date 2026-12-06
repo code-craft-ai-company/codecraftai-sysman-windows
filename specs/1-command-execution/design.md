@@ -219,6 +219,22 @@ which inherits that token automatically.
 | `elevated=True` with `skip_local_elevation_check=True` | Pass through; remote session token enforces the elevation |
 | `run_script` | The executor supplies the local `.ps1` path; runner uploads the file via SFTP, invokes PowerShell, and cleans up via `Remove-Item -Force` |
 
+### Runner Capabilities (foundations 1.4.0)
+
+Each runner declares the optional features it delivers through a `capabilities` property
+(`RunnerCapabilities`, read with `runner_capabilities(runner)`); callers use a feature only
+when it is declared.
+
+| Flag | `WindowsLocalCommandRunner` | `WindowsSshCommandRunner` (skeleton) |
+|---|---|---|
+| `private_stdin` | Yes: `stdin` goes to the child's stdin pipe only, never to argv, the execution context, the result, a log line or an error (an un-encodable character raises `UnicodeEncodeError` with no payload in it) | No |
+| `binary_stdin` | Yes: `bytes` stdin is sent unchanged; `capture_bytes=True` sets `WindowsRunResult.stdout_bytes` to the raw stdout (`stdout` stays the decoded text). `str` stdin is encoded exactly as before | No |
+| `streaming_output` | Yes, on Windows, Linux and macOS: `stream_output=True` runs `subprocess.Popen` with reader threads; `on_output`/`on_error` get decoded chunks in the calling thread as they arrive, the result holds the complete output, and `timeout` kills the child and joins the threads. Without it, the callbacks are called once after completion as before | No |
+| `secret_args` | Yes: `SecretArg` argv elements reach the child unchanged; every result `command` holds `redact_argv(args)` (the package's existing rule of recording sanitised argv), and the persistence aspect redacts `command` again before writing | No |
+
+The new keywords `capture_bytes` and `stream_output` are keyword-only and default to
+`False`. The SSH runner declares nothing until it has a transport.
+
 ---
 
 ## Elevation
