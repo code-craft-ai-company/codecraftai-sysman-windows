@@ -3,8 +3,8 @@
 
     :class:`WindowsSshCommandRunner` adapts codecraftai-interop's
     ``SshAgent`` to the ``ICommandRunner`` protocol, for Windows hosts that
-    run an OpenSSH server.  The SshAgent provides the transport (either
-    interop SSH backend, ``"paramiko"`` or ``"native"``), credential
+    run an OpenSSH server.  The SshAgent provides the transport (``"native"``,
+    or ``"paramiko"`` with interop 1.x), credential
     handling and host key verification; this module contributes:
 
     - argv semantics of :class:`WindowsLocalCommandRunner`: the program is
@@ -127,10 +127,11 @@ class WindowsSshRunnerConfig:
         :param aspects: The ``AspectsCmd`` the per-run aspects start from
                         (retry pattern, connection timeouts); every exit
                         status is accepted and the timeout is the run's.
-        :param backend: The interop SSH backend, ``"paramiko"`` or
-                        ``"native"``; None lets interop decide (the
-                        credential's ``ssh_backend``, ``CCAI_SSH_BACKEND``,
-                        then ``"paramiko"``).
+        :param backend: The interop SSH backend: ``"native"``, or
+                        ``"paramiko"`` with interop 1.x (interop 2.0 removed
+                        it); None lets interop decide (the credential's
+                        ``ssh_backend``, ``CCAI_SSH_BACKEND``, then the
+                        default: ``"native"`` since interop 1.10.0).
         :param known_hosts_path: A known_hosts file loaded in addition to the
                                  system one.
         :param verify_host_keys: True (the default) rejects unknown host

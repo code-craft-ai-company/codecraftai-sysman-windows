@@ -5,7 +5,7 @@
     The first part drives the runner with a recording fake agent.  The
     end-to-end part runs real programs through codecraftai-protocol-ssh's
     embedded server on 127.0.0.1 with interop's SshAgent, on both SSH
-    backends ("paramiko" and "native").  The server runs exec requests as
+    backends the installed interop offers ("paramiko" and "native" in 1.x, "native" since 2.0).  The server runs exec requests as
     an SSH server on that platform does: ``cmd.exe /c`` with Windows
     PowerShell on Windows, ``<login shell> -c`` with ``pwsh`` elsewhere
     (installed on the GitHub Linux and macOS runners).  Without PowerShell
@@ -194,7 +194,9 @@ def test_skip_elevation_check_leaves_the_check_out():
 
 def test_timeout_and_errors_of_both_backends_are_classified():
     from ccai.interop.protocols.ssh.exceptions import SshAuthenticationError, SshHostKeyError
-    import paramiko
+    # paramiko's exceptions are checked while an interop 1.x with the
+    # paramiko backend is installed; interop 2.0 removed paramiko (W12 P4).
+    paramiko = _installed_paramiko()
 
     runner = _runner(_FakeSshAgent(raise_on_run=socket.timeout()))
     result = runner.run(["ping.exe", "-t", "h"])
@@ -203,10 +205,13 @@ def test_timeout_and_errors_of_both_backends_are_classified():
 
     cases = [
         (SshAuthenticationError("denied"), WindowsSshErrorType.AUTH_ERROR),
-        (paramiko.AuthenticationException("denied"), WindowsSshErrorType.AUTH_ERROR),
         (SshHostKeyError("changed"), WindowsSshErrorType.HOST_KEY_ERROR),
-        (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), WindowsSshErrorType.HOST_KEY_ERROR),
     ]
+    if paramiko is not None:
+        cases.extend([
+            (paramiko.AuthenticationException("denied"), WindowsSshErrorType.AUTH_ERROR),
+            (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), WindowsSshErrorType.HOST_KEY_ERROR),
+        ])
     for error, expected in cases:
         runner = _runner(_FakeSshAgent(raise_on_run=error))
         result = runner.run(["whoami"])
@@ -406,3 +411,17 @@ def test_end_to_end_elevation_check_on_windows():
         testbase.assert_true(result.elevation_blocked, repr(result))
         testbase.assert_equal(result.stdout, "")
     return
+
+
+def _installed_paramiko():
+    """
+        :returns: The paramiko module when it is installed (interop 1.x
+                  brings it), otherwise None (interop 2.0 removed it).
+    """
+    import importlib
+    import importlib.util
+
+    rtnval = None
+    if importlib.util.find_spec("paramiko") is not None:
+        rtnval = importlib.import_module("paramiko")
+    return rtnval
