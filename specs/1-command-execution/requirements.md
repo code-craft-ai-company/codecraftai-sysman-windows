@@ -7,9 +7,9 @@ ability to dispatch OS-level commands, ordered sequences, and short inline Power
 script fragments through an `ICommandRunner` abstraction.  This spec implements the
 command-execution contract defined at
 `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` for Windows
-using `subprocess.run` (wrapped by `WindowsLocalCommandRunner`) and `paramiko` SSH
-(wrapped by `WindowsSSHCommandRunner` in `codecraftai-protocol-ssh`, using an OpenSSH
-Server target).  It covers single argv-based command execution, PowerShell-backed
+using `subprocess.run` (wrapped by `WindowsLocalCommandRunner`) and SSH through
+codecraftai-interop's `SshAgent` (wrapped by `WindowsSshCommandRunner` in
+`ccai.sysman.windows.runners.ssh`, using an OpenSSH Server target).  It covers single argv-based command execution, PowerShell-backed
 script fragments via `powershell.exe -NoProfile -Command <...>`, and ordered command
 sequences with a stop-on-failure policy.
 

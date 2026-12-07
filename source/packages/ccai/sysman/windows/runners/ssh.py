@@ -1,40 +1,58 @@
 """
-    SSH command runner for Windows.
+    SSH command runner for Windows (W12 P3).
 
-    The Windows SSH runner is a *skeleton* in this milestone.  Three
-    deployment modes are anticipated:
+    :class:`WindowsSshCommandRunner` adapts codecraftai-interop's
+    ``SshAgent`` to the ``ICommandRunner`` protocol, for Windows hosts that
+    run an OpenSSH server.  The SshAgent provides the transport (either
+    interop SSH backend, ``"paramiko"`` or ``"native"``), credential
+    handling and host key verification; this module contributes:
 
-    1. Wrap ``codecraftai-protocol-ssh`` if the package is importable in
-       the host environment.
-    2. Provide a thin ``paramiko`` adapter when ``paramiko`` is
-       installed (typically against an OpenSSH Server endpoint on the
-       Windows target host).
-    3. Raise :class:`NotImplementedError` with a clear message when
-       neither dependency is available.
+    - argv semantics of :class:`WindowsLocalCommandRunner`: the program is
+      started directly (no shell) with its arguments quoted by the Microsoft
+      C runtime rules, whatever the account's default shell is, through a
+      PowerShell runner script (:mod:`ccai.sysman.common.sshpowershellcommand`);
+    - a fixed exec command (PowerShell with a short bootstrap): the script,
+      the :class:`SecretArg` values and the stdin payload all travel on the
+      exec channel, so the command line SshAgent logs holds nothing of the
+      argv, and cmd.exe's line limit never applies;
+    - ``bytes`` and text stdin delivered exactly; without stdin the program
+      gets end-of-file at once;
+    - ``elevated=True`` checked on the target: the command runs only with an
+      Administrator token, otherwise the result is ``elevation_blocked``, as
+      the local runner reports it (an SSH logon cannot raise its token);
+    - raw stdout for ``capture_bytes`` (the program writes straight to the
+      channel), and ``output_encoding`` for programs that write in a code
+      page other than UTF-8;
+    - reliability metrics and the execution-aspect chain, matching
+      :class:`WindowsLocalCommandRunner`.
 
-    None of the dependencies above are listed in this package's
-    ``pyproject.toml``.  Adding a runtime dependency is out of scope
-    for this batch, so :class:`WindowsSshCommandRunner` ships in mode
-    3: construction succeeds (callers can introspect it for protocol
-    conformance and aspect wiring), but :meth:`run` raises a typed
-    :class:`NotImplementedError` describing the missing dependency.
-
-    The class deliberately preserves the same surface as
-    :class:`WindowsLocalCommandRunner` (aspect registry, metrics,
-    ``run`` signature) so that a future patch supplying the SSH
-    backend can fill in :meth:`_dispatch_remote` without changing any
-    caller code.
-
-    Note: unlike the local runner, the SSH runner does NOT perform a
-    process-level elevation pre-check.  Elevation on a remote Windows
-    target is determined by the remote SSH server's logon token; that
-    decision is delegated to the remote host.
+    The agent is built on the first non-dry-run :meth:`run` (or passed in
+    the configuration), so constructing a runner never opens a connection.
 """
 
+import socket
 import time
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+
+from ccai.errors.exceptions import ConfigurationError, SemanticError
+from ccai.interfaces.icommandrunner import RunnerCapabilities, SecretArg
+
+from ccai.sysman.common.sshpowershellcommand import (
+    DEFAULT_POWERSHELL_PATH,
+    is_elevation_refusal,
+    powershell_channel_stdin,
+    powershell_command_line,
+    powershell_runner_script,
+)
+from ccai.sysman.common.sshrunnersupport import (
+    LOSSLESS_DECODE_ERRORS,
+    SSH_RUNNER_CAPABILITIES,
+    classify_ssh_error,
+    lossless_output_bytes,
+    run_aspects,
+)
 
 from ccai.sysman.windows.runners.models import (
     WindowsExecutionContext,
@@ -49,17 +67,37 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "WINDOWS_SSH_RUNNER_CAPABILITIES",
     "WindowsSshCommandRunner",
     "WindowsSshRunnerConfig",
 ]
 
 
-_NOT_IMPLEMENTED_MSG = (
-    "WindowsSshCommandRunner.run is not yet wired to a transport. "
-    "Either install one of 'codecraftai-protocol-ssh' or 'paramiko' and "
-    "supply a backend, or use WindowsLocalCommandRunner for local "
-    "execution."
+#: The optional foundations runner features the Windows SSH runner delivers.
+WINDOWS_SSH_RUNNER_CAPABILITIES = SSH_RUNNER_CAPABILITIES
+
+# The message of an elevation-blocked result (the local runner's wording,
+# adapted to a remote token).
+_ELEVATION_BLOCKED_MESSAGE = (
+    "The SSH logon token on the target is not elevated; cannot satisfy "
+    "elevated=True. Log on with an Administrator account."
 )
+
+
+def _import_ssh_deps() -> tuple:
+    """
+        Imports codecraftai-interop's SshAgent and AspectsCmd and
+        codecraftai-credentials' SshCredential (both are dependencies of
+        this package) when the first SSH command runs.
+
+        :returns: ``(SshAgent, AspectsCmd, SshCredential)``.
+    """
+    from ccai.interop.aspects import AspectsCmd
+    from ccai.interop.protocols.ssh.sshagent import SshAgent
+    from ccai.credentials.sshcredential import SshCredential
+
+    rtnval = (SshAgent, AspectsCmd, SshCredential)
+    return rtnval
 
 
 @dataclass
@@ -67,23 +105,50 @@ class WindowsSshRunnerConfig:
     """
         Configuration for :class:`WindowsSshCommandRunner`.
 
-        Until the SSH backend lands, the only field consumed by the
-        skeleton is ``dry_run``.  Every other field is preserved
-        verbatim so that a future patch can construct an SshAgent
-        without breaking existing call sites.
+        Pass either a ready ``agent`` (an interop ``SshAgent`` or an object
+        with its ``run_cmd``), or the fields to build one: ``host`` and
+        ``username`` (or a ``credential``).  When ``agent`` is given, the
+        host, credential and connection fields are not used.
 
         :param host: Target host.
-        :param username: SSH username.
+        :param username: SSH username (when no ``credential`` is given).
         :param port: TCP port for SSH.
-        :param password: Password credential (optional).
+        :param password: Password (optional).
         :param key_filename: Path to a private key file (optional).
-        :param agent: Pre-built backend instance, when the caller
-                      wants to inject its own.
-        :param dry_run: When True, ``run`` returns synthetic success.
-        :param default_timeout: Default per-command timeout.
-        :param powershell_path: Path to the remote PowerShell
-                                executable used when the runner needs
-                                to wrap a script command.
+        :param agent: A pre-built agent.
+        :param dry_run: When True, ``run`` returns a synthetic success and
+                        nothing is sent.
+        :param default_timeout: Completion timeout in seconds when the
+                                caller gives none.
+        :param credential: A pre-built ``SshCredential`` (optional).
+        :param credential_identifier: The identifier of the credential built
+                                      from ``username``/``password``/
+                                      ``key_filename``.
+        :param aspects: The ``AspectsCmd`` the per-run aspects start from
+                        (retry pattern, connection timeouts); every exit
+                        status is accepted and the timeout is the run's.
+        :param backend: The interop SSH backend, ``"paramiko"`` or
+                        ``"native"``; None lets interop decide (the
+                        credential's ``ssh_backend``, ``CCAI_SSH_BACKEND``,
+                        then ``"paramiko"``).
+        :param known_hosts_path: A known_hosts file loaded in addition to the
+                                 system one.
+        :param verify_host_keys: True (the default) rejects unknown host
+                                 keys; False accepts them (explicit opt-out
+                                 for ephemeral lab hosts, no protection
+                                 against a man in the middle).
+        :param powershell_path: The PowerShell executable on the target
+                                (``powershell.exe``, ``pwsh`` or a full path).
+        :param skip_elevation_check: When True, ``elevated=True`` is not
+                                     checked on the target (for endpoints that
+                                     manage elevation another way, such as
+                                     JEA), as the local runner's option.
+        :param output_encoding: The encoding the target's programs write and a
+                                text ``stdin`` is sent in; None (the default)
+                                is UTF-8.  Console programs often write the
+                                OEM code page (for example ``"cp437"`` or
+                                ``"cp850"``).  ``stdout_bytes`` is always
+                                the raw output.
     """
 
     host: Optional[str] = None
@@ -94,13 +159,26 @@ class WindowsSshRunnerConfig:
     agent: Optional[Any] = None
     dry_run: bool = False
     default_timeout: float = 60.0
-    powershell_path: str = "powershell.exe"
+    credential: Optional[Any] = None
+    credential_identifier: str = "sshrunner"
+    aspects: Optional[Any] = None
+    backend: Optional[str] = None
+    known_hosts_path: Optional[str] = None
+    verify_host_keys: bool = True
+    powershell_path: str = DEFAULT_POWERSHELL_PATH
+    skip_elevation_check: bool = False
+    output_encoding: Optional[str] = None
 
 
 class WindowsSshCommandRunner:
     """
-        SSH-transport command runner for Windows.  Skeleton; see the
-        module docstring.
+        :class:`ICommandRunner` implementation for Windows hosts over SSH
+        (OpenSSH server), through interop's ``SshAgent``.
+
+        Declares ``private_stdin``, ``binary_stdin`` and ``secret_args`` (see
+        :attr:`capabilities`), not ``streaming_output``: ``SshAgent.run_cmd``
+        hands back the output only when the command has finished, so
+        ``on_output``/``on_error`` get it once, then.
     """
 
     def __init__(self, config: WindowsSshRunnerConfig) -> None:
@@ -111,6 +189,7 @@ class WindowsSshCommandRunner:
         self._aspects: list["IWindowsExecutionAspect"] = []
         self._metrics: WindowsSshReliabilityMetrics = WindowsSshReliabilityMetrics()
         self._agent: Any = config.agent
+        self._aspects_cmd_cls: Any = None
         return
 
     @property
@@ -121,9 +200,18 @@ class WindowsSshCommandRunner:
         return self._config
 
     @property
+    def capabilities(self) -> RunnerCapabilities:
+        """
+            The optional foundations runner features this runner delivers;
+            read it with :func:`ccai.interfaces.icommandrunner.runner_capabilities`.
+        """
+        return WINDOWS_SSH_RUNNER_CAPABILITIES
+
+    @property
     def agent(self) -> Any:
         """
-            The injected backend agent, or ``None``.
+            The agent: the configured one, the one built by the first run, or
+            ``None`` before that.
         """
         return self._agent
 
@@ -170,16 +258,45 @@ class WindowsSshCommandRunner:
         elevated: bool = False,
         cwd: Optional[str] = None,
         env: Optional[dict[str, str]] = None,
-        stdin: Optional[str] = None,
+        stdin: Union[str, bytes, None] = None,
         timeout: Optional[float] = None,
         on_output: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         capture_output: bool = True,
+        capture_bytes: bool = False,
     ) -> WindowsRunResult:
         """
-            Execute a command remotely.  In skeleton mode, the only
-            supported path is dry-run: any non-dry-run invocation
-            raises :class:`NotImplementedError`.
+            Execute a command on the remote host.
+
+            :param args: The argv; ``args[0]`` is the program (found as
+                         CreateProcess finds it).  :class:`SecretArg` elements
+                         are sent on the channel, their values never reach a
+                         command line SshAgent logs.
+            :param elevated: Require an Administrator token on the target:
+                             without one the program is not started and the
+                             result has ``elevation_blocked`` set.
+            :param cwd: Remote working directory.
+            :param env: Variables merged into the target's environment for
+                        the program.
+            :param stdin: Payload for the program's standard input, sent on
+                          the exec channel, or None (end-of-file at once).
+                          Text is encoded with ``output_encoding``.
+            :param timeout: Completion timeout in seconds; the configuration's
+                            ``default_timeout`` when None.
+            :param on_output: Called once with the whole stdout, when not empty.
+            :param on_error: Called once with the whole stderr, when not empty.
+            :param capture_output: Kept for the ``ICommandRunner`` signature;
+                                   output is always captured.
+            :param capture_bytes: When True, :attr:`WindowsRunResult.stdout_bytes`
+                                  holds the raw standard output.
+
+            :returns: The result; a transport failure is a result with exit
+                      code -1 (``timed_out`` for a timeout), not an exception.
+
+            :raises SemanticError: For a misuse, such as an empty ``args`` or an
+                                   ``env`` name holding ``=``.
+            :raises ConfigurationError: When the agent cannot be built (for
+                                        example an unknown ``backend``).
         """
         context = WindowsExecutionContext(
             args=list(args),
@@ -201,6 +318,7 @@ class WindowsSshCommandRunner:
                 command=list(context.args),
                 dry_run=True,
                 transport="ssh",
+                stdout_bytes=b"" if capture_bytes else None,
             )
             final_dry = self._apply_after_aspects(
                 context=context,
@@ -208,28 +326,43 @@ class WindowsSshCommandRunner:
             )
             return final_dry
 
-        if self._agent is None:
-            err_msg_lines = [_NOT_IMPLEMENTED_MSG]
-            err_msg_lines.append("    HOST: {}".format(self._config.host))
-            err_msg_lines.append("    USER: {}".format(self._config.username))
-            err_msg = "\n".join(err_msg_lines)
-            raise NotImplementedError(err_msg)
+        secret_values = [arg for arg in context.args if isinstance(arg, SecretArg)]
 
-        start_monotonic = time.monotonic()
-        dispatch_result = self._dispatch_remote(
-            context=context,
+        # The exec command is fixed; the runner script, the SecretArg values
+        # and the payload travel on the channel.
+        script = powershell_runner_script(
+            args=context.args,
+            env=context.env,
+            cwd=context.cwd,
+            elevated=context.elevated,
+            check_elevation=not self._config.skip_elevation_check,
+            has_stdin=stdin is not None,
+        )
+        channel_text = powershell_channel_stdin(
+            script=script,
+            secret_values=secret_values,
             stdin=stdin,
+            stdin_encoding=self._output_encoding(),
+        )
+        command_line = powershell_command_line(powershell_path=self._config.powershell_path)
+
+        self._ensure_agent()
+        aspects_cmd = self._aspects_for_run(timeout=context.timeout)
+
+        run_kwargs: dict = {"aspects": aspects_cmd, "stdin": channel_text}
+
+        result = self._dispatch_remote(
+            context=context,
+            command_line=command_line,
+            run_kwargs=run_kwargs,
             on_output=on_output,
             on_error=on_error,
-            capture_output=capture_output,
+            capture_bytes=capture_bytes,
         )
-        end_monotonic = time.monotonic()
-        dispatch_result.duration_ms = (end_monotonic - start_monotonic) * 1000.0
 
-        self._update_metrics(result=dispatch_result, error=None)
         final_result = self._apply_after_aspects(
             context=context,
-            result=dispatch_result,
+            result=result,
         )
         return final_result
 
@@ -237,29 +370,174 @@ class WindowsSshCommandRunner:
         self,
         *,
         context: WindowsExecutionContext,
-        stdin: Optional[str],
+        command_line: str,
+        run_kwargs: dict,
         on_output: Optional[Callable[[str], None]],
         on_error: Optional[Callable[[str], None]],
-        capture_output: bool,
+        capture_bytes: bool,
     ) -> WindowsRunResult:
         """
-            Dispatch the command via the configured agent.
-
-            The skeleton form raises :class:`NotImplementedError`.  A
-            future patch will replace the body with calls into either
-            ``codecraftai-protocol-ssh`` or a ``paramiko`` channel
-            against an OpenSSH Server on the target host.
+            Runs the command line through the agent and turns the outcome
+            (or a transport failure) into a result, updating the metrics.
         """
-        err_msg_lines = [_NOT_IMPLEMENTED_MSG]
-        err_msg_lines.append("    AGENT: {!r}".format(self._agent))
-        err_msg = "\n".join(err_msg_lines)
-        raise NotImplementedError(err_msg)
+        start_monotonic = time.monotonic()
+        error: Optional[BaseException] = None
+        timed_out = False
+        try:
+            status, stdout_text, stderr_text = self._agent.run_cmd(command_line, **run_kwargs)
+        except (ConfigurationError, SemanticError):
+            # A misuse is reported, not turned into a failed command result.
+            raise
+        except socket.timeout as ste:
+            error = ste
+            timed_out = True
+            status, stdout_text, stderr_text = -1, "", "Command timed out"
+        except TimeoutError as toe:
+            error = toe
+            timed_out = True
+            status, stdout_text, stderr_text = -1, "", str(toe) or "Command timed out"
+        except Exception as ex:
+            error = ex
+            status, stdout_text, stderr_text = -1, "", str(ex)
+        end_monotonic = time.monotonic()
+
+        stdout_raw_all = lossless_output_bytes(stdout_text)
+        stdout_final = self._decode_output(stdout_text)
+        stderr_final = self._decode_output(stderr_text)
+
+        elevation_blocked = error is None and is_elevation_refusal(status, stderr_final)
+        if elevation_blocked:
+            status = -1
+            stdout_final = ""
+            stdout_raw_all = b""
+            stderr_final = _ELEVATION_BLOCKED_MESSAGE
+
+        if on_output is not None and len(stdout_final) > 0:
+            on_output(stdout_final)
+        if on_error is not None and len(stderr_final) > 0:
+            on_error(stderr_final)
+
+        stdout_raw: Optional[bytes] = None
+        if capture_bytes:
+            stdout_raw = stdout_raw_all
+
+        result = WindowsRunResult(
+            exit_code=status if status is not None else -1,
+            stdout=stdout_final,
+            stderr=stderr_final,
+            command=list(context.args),
+            timed_out=timed_out,
+            transport="ssh",
+            duration_ms=(end_monotonic - start_monotonic) * 1000.0,
+            elevation_blocked=elevation_blocked,
+            stdout_bytes=stdout_raw,
+        )
+
+        self._update_metrics(result=result, error=error)
+        return result
+
+    def _output_encoding(self) -> str:
+        """
+            The encoding of the target's program output and of text stdin.
+        """
+        rtnval = self._config.output_encoding if self._config.output_encoding is not None else "utf-8"
+        return rtnval
+
+    def _decode_output(self, text: Optional[str]) -> str:
+        """
+            Output as text in :meth:`_output_encoding`.  SshAgent decoded it
+            from UTF-8 losslessly, so another encoding is applied to the
+            exact bytes; bytes that are not valid in it are kept
+            (``surrogateescape``).
+        """
+        if text is None:
+            return ""
+        if self._config.output_encoding is None:
+            return text
+        rtnval = lossless_output_bytes(text).decode(self._config.output_encoding, LOSSLESS_DECODE_ERRORS)
+        return rtnval
+
+    def _ensure_agent(self) -> None:
+        """
+            Builds the ``SshAgent`` on first use when the configuration does
+            not carry one.
+
+            :raises ConfigurationError: When neither ``agent`` nor ``host`` (and
+                                        ``username`` or ``credential``) is set,
+                                        or interop refuses the settings.
+        """
+        if self._agent is not None and self._aspects_cmd_cls is not None:
+            return
+
+        ssh_agent_cls, aspects_cmd_cls, ssh_credential_cls = _import_ssh_deps()
+        self._aspects_cmd_cls = aspects_cmd_cls
+
+        if self._agent is not None:
+            return
+
+        if self._config.host is None:
+            err_msg_lines = ["WindowsSshRunnerConfig needs 'host' when no 'agent' is given."]
+            raise ConfigurationError("\n".join(err_msg_lines))
+
+        credential = self._config.credential
+        if credential is None:
+            if self._config.username is None:
+                err_msg_lines = [
+                    "WindowsSshRunnerConfig needs 'username' when no 'credential' is given.",
+                    "    HOST: {}".format(self._config.host),
+                ]
+                raise ConfigurationError("\n".join(err_msg_lines))
+            credential = ssh_credential_cls(
+                identifier=self._config.credential_identifier,
+                categories=["ssh"],
+                username=self._config.username,
+                password=self._config.password,
+                keyfile=self._config.key_filename,
+                allow_agent=True,
+            )
+
+        # Only the settings that differ from SshAgent's defaults are passed.
+        agent_kwargs: dict = {"port": self._config.port}
+        if self._config.backend is not None:
+            agent_kwargs["backend"] = self._config.backend
+        if self._config.known_hosts_path is not None:
+            agent_kwargs["known_hosts_path"] = self._config.known_hosts_path
+        if self._config.verify_host_keys is False:
+            agent_kwargs["verify_host_keys"] = False
+
+        self._agent = ssh_agent_cls(
+            host=self._config.host,
+            primary_credential=credential,
+            **agent_kwargs,
+        )
+        return
+
+    def _aspects_for_run(self, *, timeout: Optional[float]) -> Any:
+        """
+            The aspects of one run: every exit status accepted, the caller's
+            timeout (or ``default_timeout``), lossless output decoding.
+        """
+        completion_timeout = timeout if timeout is not None else self._config.default_timeout
+        rtnval = run_aspects(
+            base_aspects=self._config.aspects,
+            completion_timeout=completion_timeout,
+            aspects_cmd_cls=self._aspects_cmd_cls,
+        )
+        return rtnval
+
+    def _classify_error(self, error: BaseException) -> WindowsSshErrorType:
+        """
+            Maps an exception from the agent (either interop backend) to a
+            :class:`WindowsSshErrorType`.
+        """
+        rtnval = WindowsSshErrorType(classify_ssh_error(error))
+        return rtnval
 
     def _update_metrics(
         self,
         *,
         result: WindowsRunResult,
-        error: Optional[Exception],
+        error: Optional[BaseException],
     ) -> None:
         """
             Update the cumulative metrics with a single execution
@@ -273,12 +551,18 @@ class WindowsSshCommandRunner:
         if result.timed_out is True:
             self._metrics.timeout_count = self._metrics.timeout_count + 1
 
+        if result.elevation_blocked is True:
+            self._metrics.elevation_block_count = (
+                self._metrics.elevation_block_count + 1
+            )
+
         if error is not None:
             self._metrics.last_error = str(error)
-            self._metrics.last_error_type = WindowsSshErrorType.UNKNOWN_ERROR
-            self._metrics.connection_error_count = (
-                self._metrics.connection_error_count + 1
-            )
+            self._metrics.last_error_type = self._classify_error(error)
+            if not isinstance(error, (socket.timeout, TimeoutError)):
+                self._metrics.connection_error_count = (
+                    self._metrics.connection_error_count + 1
+                )
 
         if result.duration_ms is not None:
             self._metrics.total_duration_ms = (

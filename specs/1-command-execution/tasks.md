@@ -141,7 +141,8 @@ Source files under `source/packages/ccai/sysman/windows/runners/`:
   succeeds; `run()` raises `NotImplementedError` on non-dry-run paths (no SSH
   library is in `pyproject.toml`).  The local-runner elevation pre-check is
   intentionally NOT mirrored on the SSH runner; remote elevation is the
-  remote SSH server's responsibility.
+  remote SSH server's responsibility.  Superseded by W12 P3: the runner is
+  SshAgent-backed and checks the remote token for `elevated=True`.
 - [x] R4. `aspects/base.py` — `IWindowsExecutionAspect` Protocol.
 - [x] R5. `aspects/persistence.py` — `WindowsPersistenceAspect` /
   `WindowsPersistenceAspectConfig`.  Records `elevation_blocked` alongside
@@ -167,3 +168,22 @@ Tests under
   `test_run_does_not_prepend_sudo_or_anything_when_elevated`.
 - [x] R10. `test_aspects.py` (7 tests) — port of Ubuntu/macOS plus
   `test_retry_aspect_does_not_retry_on_elevation_block`.
+
+- [x] W12 P3. SSH command runner (1.5.0, needs codecraftai-sysman-common 1.5.0 and
+  codecraftai-interop >= 1.9.0).  `WindowsSshCommandRunner` is no longer a skeleton:
+  it adapts interop's `SshAgent` (backend `"paramiko"` or `"native"`, config field
+  `backend`), built on the first non-dry-run `run` (construction never connects;
+  missing `host` / `username` -> `ConfigurationError` at run time).  New config fields
+  `credential`, `credential_identifier`, `aspects`, `backend`, `known_hosts_path`,
+  `verify_host_keys` (default True), `skip_elevation_check` (default False),
+  `output_encoding` (None = UTF-8; `stdout_bytes` always raw); `powershell_path` is
+  used.  Command from `ccai.sysman.common.sshpowershellcommand`: fixed exec command
+  `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand <bootstrap>`, the
+  runner script, `SecretArg` values and payload on the channel, the program started
+  directly via `ProcessStartInfo` with MSVCRT argument quoting; works whatever the
+  account's default shell is.  `elevated=True` is checked on the target (exit 740 +
+  marker -> `elevation_blocked` result).  Declares `private_stdin`, `binary_stdin`,
+  `secret_args` (not `streaming_output`).  Transport failures are results with exit
+  code -1 (`timed_out` for timeouts), metrics classified by
+  `ccai.sysman.common.sshrunnersupport.classify_ssh_error`.
+  Tests: `test_sshcommandrunner.py` (with `sshrunnertestserver.py`).

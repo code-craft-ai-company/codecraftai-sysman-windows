@@ -7,8 +7,8 @@ The command-execution feature is implemented as a single module,
 class.  This spec implements the command-execution contract defined at
 `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` for Windows
 using `subprocess.run` (wrapped inside `WindowsLocalCommandRunner`) for local execution
-and `paramiko` (wrapped inside `WindowsSSHCommandRunner`, which lives in
-`codecraftai-protocol-ssh`) for remote execution over OpenSSH Server.  The coordinator
+and codecraftai-interop's `SshAgent` (wrapped inside `WindowsSshCommandRunner`, which
+lives in `ccai.sysman.windows.runners.ssh`) for remote execution over OpenSSH Server.  The coordinator
 instantiates the executor with a runner and a config, then calls `run`, `run_sequence`,
 or `run_script` to dispatch work.
 
@@ -30,10 +30,10 @@ Windows is an *assertion* — the executor cannot acquire an Administrator token
 subprocess time (Windows' `runas` is interactive-only).  If the caller requests
 `elevated=True` and the host process is not already elevated, the executor returns a
 typed failure **without invoking the runner**.  SSH runs delegate the elevation check
-to the remote SSH server's token.
+to the remote SSH logon token: `WindowsSshCommandRunner` checks it on the target.
 
 The feature works identically whether commands execute locally (via
-`WindowsLocalCommandRunner`) or remotely over SSH (via `WindowsSSHCommandRunner`).
+`WindowsLocalCommandRunner`) or remotely over SSH (via `WindowsSshCommandRunner`).
 
 **See Also:** [Command Runner Architecture](../command-runner-architecture/design.md) for
 details on local/SSH execution, reliability tracking, and aspect configuration.
@@ -69,8 +69,8 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
           ┌──────────────┴──────────────┐
           ▼                             ▼
 ┌────────────────────────────┐  ┌────────────────────────────┐
-│ WindowsLocalCommandRunner  │  │ WindowsSSHCommandRunner    │
-│ - subprocess.run()         │  │ - paramiko connection      │
+│ WindowsLocalCommandRunner  │  │ WindowsSshCommandRunner    │
+│ - subprocess.run()         │  │ - SshAgent (interop)       │
 │ - shell=False argv exec    │  │ - reliability metrics      │
 │ - relies on host token     │  │ - remote OpenSSH Server    │
 └────────────────────────────┘  └────────────────────────────┘
@@ -213,10 +213,19 @@ which inherits that token automatically.
 
 ### SSH Execution
 
-| Situation | Behaviour of `WindowsSSHCommandRunner` |
+`WindowsSshCommandRunner` (W12 P3) adapts codecraftai-interop's `SshAgent` (interop >= 1.9.0,
+either backend, `"paramiko"` or `"native"`); the target needs an OpenSSH server.  The
+command comes from `ccai.sysman.common.sshpowershellcommand` and works whatever the
+account's default shell is.
+
+| Situation | Behaviour of `WindowsSshCommandRunner` |
 |---|---|
-| Any invocation | Joined argv with double-quoting per arg, sent to the remote OpenSSH Server (which defaults to PowerShell as the subsystem shell on Windows 10 build 1809+) |
-| `elevated=True` with `skip_local_elevation_check=True` | Pass through; remote session token enforces the elevation |
+| Any invocation | Fixed exec command `<powershell_path> -NoLogo -NoProfile -NonInteractive -EncodedCommand <bootstrap>`; the runner script, the `SecretArg` values and the stdin payload travel on the exec channel, so the logged command line holds nothing of the argv and cmd.exe's line limit never applies |
+| Program start | The script starts `args[0]` directly (no shell) via `ProcessStartInfo`, arguments quoted by the MSVCRT rules (as `subprocess.list2cmdline`), `env` merged into the target's environment, `cwd` as working directory; exit code is the program's |
+| `stdin` (`str` or `bytes`) | Written to the program's stdin exactly (text encoded with `output_encoding`), then closed; without `stdin` the program gets end-of-file at once |
+| `elevated=True` | Checked on the target: without an Administrator token the script exits 740 with a marker line and the program is not started; the runner returns an `elevation_blocked` result (`exit_code=-1`). `skip_elevation_check=True` skips the check |
+| Output | Decoded with `output_encoding` (None = UTF-8; e.g. `"cp850"` for OEM code page programs); `stdout_bytes` (`capture_bytes=True`) is always the raw stdout |
+| Transport failure | Result with `exit_code=-1` (`timed_out=True` for a timeout); metrics `last_error_type` from `classify_ssh_error` |
 | `run_script` | The executor supplies the local `.ps1` path; runner uploads the file via SFTP, invokes PowerShell, and cleans up via `Remove-Item -Force` |
 
 ### Runner Capabilities (foundations 1.4.0)
@@ -225,15 +234,24 @@ Each runner declares the optional features it delivers through a `capabilities` 
 (`RunnerCapabilities`, read with `runner_capabilities(runner)`); callers use a feature only
 when it is declared.
 
-| Flag | `WindowsLocalCommandRunner` | `WindowsSshCommandRunner` (skeleton) |
+| Flag | `WindowsLocalCommandRunner` | `WindowsSshCommandRunner` (SshAgent-backed, W12 P3) |
 |---|---|---|
-| `private_stdin` | Yes: `stdin` goes to the child's stdin pipe only, never to argv, the execution context, the result, a log line or an error (an un-encodable character raises `UnicodeEncodeError` with no payload in it) | No |
-| `binary_stdin` | Yes: `bytes` stdin is sent unchanged; `capture_bytes=True` sets `WindowsRunResult.stdout_bytes` to the raw stdout (`stdout` stays the decoded text). `str` stdin is encoded exactly as before | No |
-| `streaming_output` | Yes, on Windows, Linux and macOS: `stream_output=True` runs `subprocess.Popen` with reader threads; `on_output`/`on_error` get decoded chunks in the calling thread as they arrive, the result holds the complete output, and `timeout` kills the child and joins the threads. Without it, the callbacks are called once after completion as before | No |
-| `secret_args` | Yes: `SecretArg` argv elements reach the child unchanged; every result `command` holds `redact_argv(args)` (the package's existing rule of recording sanitised argv), and the persistence aspect redacts `command` again before writing | No |
+| `private_stdin` | Yes: `stdin` goes to the child's stdin pipe only, never to argv, the execution context, the result, a log line or an error (an un-encodable character raises `UnicodeEncodeError` with no payload in it) | Yes: `stdin` travels on the exec channel, never on the command line |
+| `binary_stdin` | Yes: `bytes` stdin is sent unchanged; `capture_bytes=True` sets `WindowsRunResult.stdout_bytes` to the raw stdout (`stdout` stays the decoded text). `str` stdin is encoded exactly as before | Yes: `bytes` stdin reaches the program exactly; `capture_bytes=True` gives the raw stdout |
+| `streaming_output` | Yes, on Windows, Linux and macOS: `stream_output=True` runs `subprocess.Popen` with reader threads; `on_output`/`on_error` get decoded chunks in the calling thread as they arrive, the result holds the complete output, and `timeout` kills the child and joins the threads. Without it, the callbacks are called once after completion as before | No: `SshAgent.run_cmd` returns the output when the command has finished; `on_output`/`on_error` get the whole output once, at the end |
+| `secret_args` | Yes: `SecretArg` argv elements reach the child unchanged; every result `command` holds `redact_argv(args)` (the package's existing rule of recording sanitised argv), and the persistence aspect redacts `command` again before writing | Yes: `SecretArg` values travel on the exec channel, never on the command line `SshAgent` logs |
 
 The new keywords `capture_bytes` and `stream_output` are keyword-only and default to
-`False`. The SSH runner declares nothing until it has a transport.
+`False`. The SSH runner declares
+`ccai.sysman.common.sshrunnersupport.SSH_RUNNER_CAPABILITIES`.
+
+`WindowsSshRunnerConfig`: `agent` or `host` + `username` (or `credential`), `port`,
+`password`, `key_filename`, `credential_identifier`, `aspects`, `backend`,
+`known_hosts_path`, `verify_host_keys` (default True; False is an explicit opt-out),
+`powershell_path`, `skip_elevation_check` (default False), `output_encoding`,
+`default_timeout`, `dry_run` (no `sudo_path`).  The agent is built on the first
+non-dry-run `run` (construction never connects); a missing `host` / `username` raises
+`ConfigurationError` then.
 
 ---
 
@@ -243,7 +261,7 @@ The new keywords `capture_bytes` and `stream_output` are keyword-only and defaul
 |---|---|---|
 | `elevated=True`, local runner, host elevated | Invoke runner with `elevated=True` | Runner spawns child which inherits Administrator token |
 | `elevated=True`, local runner, host NOT elevated | Return typed `WindowsCommandResult(success=False, stderr="elevation requested but host process is not Administrator")` **without invoking runner** | — |
-| `elevated=True`, SSH runner (`skip_local_elevation_check=True`) | Invoke runner with `elevated=True` | Remote server enforces elevation; if the SSH user lacks Administrator, the server returns a non-zero exit |
+| `elevated=True`, SSH runner (`skip_local_elevation_check=True`) | Invoke runner with `elevated=True` | Runner checks the remote logon token on the target; without an Administrator token the program is not started and the result is `elevation_blocked` |
 | `elevated=False` | Invoke runner with `elevated=False` | Runner spawns child with the caller's standard token |
 | `dry_run=True` | Skip the elevation pre-check entirely and reflect the requested value in the synthetic result | — |
 
