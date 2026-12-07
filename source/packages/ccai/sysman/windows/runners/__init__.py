@@ -13,10 +13,12 @@
       Declares every foundations 1.4.0 runner capability
       (``private_stdin``, ``binary_stdin``, ``streaming_output``,
       ``secret_args``).
-    - :class:`WindowsSshCommandRunner` -- skeleton SSH runner that
-      preserves the public surface of the local runner so that a
-      future patch can plug in the transport (``paramiko`` against
-      OpenSSH Server) without affecting callers.
+    - :class:`WindowsSshCommandRunner` -- SSH runner with the public
+      surface of the local runner, backed by codecraftai-interop's
+      ``SshAgent`` (either interop SSH backend) against an OpenSSH
+      Server.  ``elevated=True`` is checked on the target and refused
+      as an ``elevation_blocked`` result without an Administrator
+      token.
     - :class:`WindowsRunResult` -- the runner result dataclass.
     - The aspect classes for retry, timeout, and persistence.
 """

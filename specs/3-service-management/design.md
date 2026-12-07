@@ -64,7 +64,7 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
           ▼                             ▼
 ┌──────────────────────────┐  ┌──────────────────────────┐
 │ WindowsLocalCommandRunner│  │ WindowsSSHCommandRunner  │
-│ - subprocess.run()       │  │ - paramiko connection    │
+│ - subprocess.run()       │  │ - SshAgent (interop)     │
 │ - host-token elevation   │  │ - remote OpenSSH Server  │
 └──────────────────────────┘  └──────────────────────────┘
 ```
